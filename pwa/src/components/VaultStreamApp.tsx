@@ -452,6 +452,9 @@ export default function VaultStreamApp() {
   // Modals & YouTube-style Playback Queue + Independent Manga Reader
   const [queue, setQueue] = useState<VaultVideoItem[]>([]);
   const [queueIndex, setQueueIndex] = useState<number>(-1);
+  const queueHydratedRef = useRef(false);
+  const lastAppliedQueueTsRef = useRef(-1);
+  const savedQueueResumeIdxRef = useRef(0);
   const [startTimeOverride, setStartTimeOverride] = useState<number | null>(null);
   const [startTimeNonce, setStartTimeNonce] = useState<number>(0);
   const [activeManga, setActiveManga] = useState<VaultVideoItem | null>(null);
@@ -675,9 +678,16 @@ export default function VaultStreamApp() {
 
   const handleClosePlayer = useCallback(() => {
     setStartTimeOverride(null);
-    setQueue([]);
     setQueueIndex(-1);
   }, []);
+
+  const handleClearSavedQueue = useCallback(() => {
+    setStartTimeOverride(null);
+    setQueue([]);
+    setQueueIndex(-1);
+    savedQueueResumeIdxRef.current = 0;
+    showQueueToast("保存済みキューを空にしました");
+  }, [showQueueToast]);
 
   const { customGenres, videoMeta: userMetaMap, useAutoGenres } = userData;
 
@@ -839,6 +849,72 @@ export default function VaultStreamApp() {
     },
     [accessToken, masterKey, folderId, scheduleCloudSync]
   );
+
+  // Hydrate persisted playback queue once library loads or newer remote queue sync arrives
+  useEffect(() => {
+    if (videos.length === 0) return;
+    const savedTs = userData.queueUpdatedAt ?? 0;
+    const shouldHydrate = !queueHydratedRef.current || savedTs > lastAppliedQueueTsRef.current;
+    if (!shouldHydrate) return;
+
+    queueHydratedRef.current = true;
+    lastAppliedQueueTsRef.current = savedTs;
+
+    const savedIds = userData.queueIds ?? [];
+    if (savedIds.length === 0) {
+      if (queueIndex < 0) {
+        setQueue([]);
+        savedQueueResumeIdxRef.current = 0;
+      }
+      return;
+    }
+
+    const byId = new Map(videos.map((v) => [v.id, v]));
+    const restored = savedIds
+      .map((id) => byId.get(id))
+      .filter((v): v is VaultVideoItem => Boolean(v));
+
+    if (queueIndex < 0) {
+      setQueue(restored);
+      const rawIdx = typeof userData.queueIndex === "number" ? userData.queueIndex : 0;
+      savedQueueResumeIdxRef.current =
+        restored.length > 0 ? Math.min(Math.max(0, rawIdx), restored.length - 1) : 0;
+    }
+  }, [videos, userData.queueIds, userData.queueIndex, userData.queueUpdatedAt, queueIndex]);
+
+  // Persist playback queue locally + encrypted Google Drive user_meta.enc on every change
+  useEffect(() => {
+    if (!queueHydratedRef.current) return;
+    const nextIds = queue.map((v) => v.id);
+    const nextIdx =
+      queueIndex >= 0 && queueIndex < nextIds.length
+        ? queueIndex
+        : nextIds.length > 0
+          ? Math.min(Math.max(0, savedQueueResumeIdxRef.current), nextIds.length - 1)
+          : 0;
+    if (queueIndex >= 0 && queueIndex < nextIds.length) {
+      savedQueueResumeIdxRef.current = queueIndex;
+    }
+
+    const prevIds = userData.queueIds ?? [];
+    const prevIdx = typeof userData.queueIndex === "number" ? userData.queueIndex : 0;
+    const sameIds =
+      prevIds.length === nextIds.length && prevIds.every((id, i) => id === nextIds[i]);
+    if (sameIds && prevIdx === nextIdx) return;
+
+    const now = Date.now();
+    lastAppliedQueueTsRef.current = now;
+    updateUserData(
+      (prev) => ({
+        ...prev,
+        queueIds: nextIds,
+        queueIndex: nextIdx,
+        queueUpdatedAt: now,
+      }),
+      400,
+      true
+    );
+  }, [queue, queueIndex, userData.queueIds, userData.queueIndex, updateUserData]);
 
   const loadLibrary = useCallback(
     async (
@@ -5141,6 +5217,40 @@ export default function VaultStreamApp() {
           </span>
         </div>
       )}
+
+      {/* Saved Queue Resume Pill on Home (when queue is persisted and player is closed) */}
+      {accessToken &&
+        (!vaultConfig || masterKey) &&
+        queue.length > 0 &&
+        !activeVideo &&
+        !activeManga && (
+          <div className="fixed bottom-20 right-3 z-40 flex items-center gap-1.5 rounded-full border border-indigo-500/45 bg-zinc-950/95 py-1.5 pl-3.5 pr-1.5 shadow-2xl shadow-black/70 backdrop-blur-xl md:bottom-5 md:right-5">
+            <button
+              type="button"
+              onClick={() => {
+                const idx = Math.min(
+                  Math.max(0, savedQueueResumeIdxRef.current),
+                  Math.max(0, queue.length - 1)
+                );
+                handleSelectQueueIndex(idx);
+              }}
+              className="inline-flex items-center gap-2 text-xs font-semibold text-indigo-100 transition hover:text-white"
+              title="保存された再生キューの続きから再生"
+            >
+              <ListMusic className="h-4 w-4 text-indigo-400" />
+              <span>キューを再生（{queue.length} 件）</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleClearSavedQueue}
+              className="flex h-7 w-7 items-center justify-center rounded-full text-zinc-400 transition hover:bg-zinc-800 hover:text-rose-300"
+              title="保存済みキューをクリア"
+              aria-label="保存済みキューをクリア"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
 
       {/* Video Player Modal (YouTube Watch Page + Queue + Universal Mini-Player / PiP) */}
       {activeVideo && accessToken && (

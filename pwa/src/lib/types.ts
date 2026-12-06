@@ -23,7 +23,7 @@ export interface VaultMangaPage {
 
 export interface VaultManifest {
   version: number;
-  kind?: "hls" | "direct" | "manga";
+  kind?: "hls" | "direct" | "manga" | "chunked";
   encrypted?: boolean;
   id: string;
   title: string;
@@ -44,6 +44,9 @@ export interface VaultManifest {
   pages?: VaultMangaPage[];
   sourceFileName?: string;
   genres?: string[];
+  /** Chunked-upload (large file) support: encrypted parts in order */
+  chunkSize?: number;
+  chunks?: Array<{ fileId: string; size: number }>;
 }
 
 export interface VaultVideoItem {
@@ -90,6 +93,8 @@ export interface VideoUserMeta {
   removedGenres?: string[];
   thumbnailTimeSec?: number;
   thumbnailUpdatedAt?: string;
+  /** true when the thumbnail frame was picked automatically (not by the user) */
+  thumbnailAutoPicked?: boolean;
   updatedAt?: number;
 }
 
@@ -106,6 +111,9 @@ export interface SyncedVaultUserData {
   customGenres: CustomGenreDef[];
   videoMeta: Record<string, VideoUserMeta>;
   progress?: Record<string, PlaybackProgress>;
+  queueIds?: string[];
+  queueIndex?: number;
+  queueUpdatedAt?: number;
 }
 
 export type NavSection = "home" | "genres" | "favorites" | "history" | "files";

@@ -275,6 +275,11 @@ export function loadLocalUserData(): SyncedVaultUserData {
         customGenres: Array.isArray(parsed.customGenres) ? parsed.customGenres : [],
         videoMeta: parsed.videoMeta && typeof parsed.videoMeta === "object" ? parsed.videoMeta : {},
         progress: parsed.progress && typeof parsed.progress === "object" ? parsed.progress : undefined,
+        queueIds: Array.isArray(parsed.queueIds)
+          ? parsed.queueIds.filter((x): x is string => typeof x === "string")
+          : undefined,
+        queueIndex: typeof parsed.queueIndex === "number" ? parsed.queueIndex : undefined,
+        queueUpdatedAt: typeof parsed.queueUpdatedAt === "number" ? parsed.queueUpdatedAt : undefined,
       };
     }
 
@@ -341,6 +346,8 @@ export function mergeSyncedUserData(
       ...primary,
       thumbnailTimeSec: primary.thumbnailTimeSec ?? secondary.thumbnailTimeSec,
       thumbnailUpdatedAt: primary.thumbnailUpdatedAt ?? secondary.thumbnailUpdatedAt,
+      thumbnailAutoPicked:
+        primary.thumbnailAutoPicked ?? secondary.thumbnailAutoPicked ?? undefined,
       updatedAt: Math.max(lTs, rTs) || undefined,
     };
   }
@@ -366,6 +373,23 @@ export function mergeSyncedUserData(
   // 3. Progress merge (already per-video newest timestamp)
   const mergedProgress = mergeProgressMaps(local.progress ?? {}, remote.progress);
 
+  // 4. Playback queue merge (newest queueUpdatedAt wins across devices)
+  const lQueueTs = local.queueUpdatedAt ?? 0;
+  const rQueueTs = remote.queueUpdatedAt ?? 0;
+  const useLocalQueue =
+    lQueueTs > 0 || rQueueTs > 0
+      ? lQueueTs >= rQueueTs
+      : (local.queueIds?.length ?? 0) >= (remote.queueIds?.length ?? 0);
+  const mergedQueueIds = useLocalQueue
+    ? local.queueIds
+      ? [...local.queueIds]
+      : undefined
+    : remote.queueIds
+      ? [...remote.queueIds]
+      : undefined;
+  const mergedQueueIndex = useLocalQueue ? local.queueIndex : remote.queueIndex;
+  const mergedQueueUpdatedAt = Math.max(lQueueTs, rQueueTs) || undefined;
+
   return {
     version: 1,
     updatedAt: Math.max(localGlobalTs, remoteGlobalTs),
@@ -374,6 +398,9 @@ export function mergeSyncedUserData(
     customGenres: mergedCustomGenres,
     videoMeta: mergedVideoMeta,
     progress: mergedProgress,
+    queueIds: mergedQueueIds,
+    queueIndex: mergedQueueIndex,
+    queueUpdatedAt: mergedQueueUpdatedAt,
   };
 }
 
