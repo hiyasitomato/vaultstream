@@ -1,6 +1,6 @@
 "use client";
 
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { BookOpen, Camera, Check, Film, Heart, ListChecks, ListPlus, Play, Plus, Tag } from "lucide-react";
 import {
   driveFetchCachedThumbnailUrl,
@@ -16,6 +16,7 @@ import {
 } from "@/lib/drive";
 import { extractSeriesBadge, getGenreStyle, sortGenresForCard } from "@/lib/genres";
 import { prefetchSegmentUrl } from "@/lib/segmentCache";
+import { observeElementOnce } from "@/lib/sharedObserver";
 import type { CustomGenreDef, PlaybackProgress, VaultVideoItem } from "@/lib/types";
 
 const CARD_DATE_FORMATTER = new Intl.DateTimeFormat("ja-JP", {
@@ -33,6 +34,7 @@ interface VideoCardProps {
   isInQueue?: boolean;
   progress?: PlaybackProgress;
   thumbnailTimeSec?: number;
+  thumbnailAutoPicked?: boolean;
   thumbVersion?: number;
   compact?: boolean;
   portraitCover?: boolean;
@@ -58,6 +60,7 @@ function VideoCard({
   isInQueue = false,
   progress,
   thumbnailTimeSec,
+  thumbnailAutoPicked = false,
   thumbVersion = 0,
   compact = false,
   portraitCover = false,
@@ -138,37 +141,24 @@ function VideoCard({
 
   useEffect(() => {
     const el = cardRef.current;
-    if (!el || typeof IntersectionObserver === "undefined") {
-      setInView(true);
-      setIsVisibleNow(true);
-      return;
-    }
-    // Wide 1400px swipe-ahead margin so fast mobile/PC swiping hits pre-loaded thumbnails
-    const preloadObserver = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((e) => e.isIntersecting)) {
-          setInView(true);
-          preloadObserver.disconnect();
-        }
-      },
-      { rootMargin: "1400px 400px" }
+    if (!el) return;
+    // Shared singleton IntersectionObservers across all cards (zero per-card observer overhead!)
+    const unsubPreload = observeElementOnce(
+      el,
+      () => setInView(true),
+      "1400px 400px"
     );
-    // Strict viewport check so currently visible cards jump to HIGH LIFO priority
-    const visibleObserver = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((e) => e.isIntersecting)) {
-          setIsVisibleNow(true);
-          setInView(true);
-          visibleObserver.disconnect();
-        }
+    const unsubVisible = observeElementOnce(
+      el,
+      () => {
+        setIsVisibleNow(true);
+        setInView(true);
       },
-      { rootMargin: "100px" }
+      "100px"
     );
-    preloadObserver.observe(el);
-    visibleObserver.observe(el);
     return () => {
-      preloadObserver.disconnect();
-      visibleObserver.disconnect();
+      unsubPreload();
+      unsubVisible();
     };
   }, []);
 
@@ -231,7 +221,7 @@ function VideoCard({
       Math.abs((video.width ?? 16) / Math.max(1, video.height ?? 9) - 16 / 9) > 0.22);
   const pageCount = video.pageCount ?? video.manifest?.pageCount ?? video.manifest?.pages?.length ?? 0;
 
-  const seriesBadge = extractSeriesBadge(video.title);
+  const seriesBadge = useMemo(() => extractSeriesBadge(video.title), [video.title]);
   const qualityBadge =
     (video.height ?? 0) >= 2160
       ? "4K"
@@ -241,14 +231,16 @@ function VideoCard({
           ? "HD"
           : null;
 
-  const createdLabel = (() => {
+  const createdLabel = useMemo(() => {
     try {
       const d = new Date(video.createdAt);
       return Number.isNaN(d.getTime()) ? "" : CARD_DATE_FORMATTER.format(d);
     } catch {
       return "";
     }
-  })();
+  }, [video.createdAt]);
+
+  const sortedCardGenres = useMemo(() => sortGenresForCard(genres), [genres]);
 
   const getResumeSec = () =>
     progress &&
@@ -284,20 +276,23 @@ function VideoCard({
       .catch(() => undefined);
   };
 
+  const spriteTotalFrames = spriteGrid.cols * spriteGrid.rows;
   const handleThumbPointerMove = (e: React.PointerEvent<HTMLButtonElement>) => {
     // Only scrub storyboard sprite on real desktop mouse hover — never on touch swipes!
     if (e.pointerType !== "mouse" || selectionMode || !video.spriteFileId) return;
     ensureSpriteLoaded();
     const rect = e.currentTarget.getBoundingClientRect();
     if (rect.width <= 0) return;
-    const ratio = Math.min(0.999, Math.max(0, (e.clientX - rect.left) / rect.width));
-    setScrubRatio(ratio);
+    const rawRatio = Math.min(0.999, Math.max(0, (e.clientX - rect.left) / rect.width));
+    // Quantize to discrete sprite frame so pointermove only re-renders when frame changes!
+    const nextIdx = Math.min(spriteTotalFrames - 1, Math.max(0, Math.round(rawRatio * spriteTotalFrames)));
+    const quantizedRatio = spriteTotalFrames > 1 ? nextIdx / (spriteTotalFrames - 1) : rawRatio;
+    setScrubRatio((prev) => (prev === quantizedRatio ? prev : quantizedRatio));
   };
 
-  const spriteTotalFrames = spriteGrid.cols * spriteGrid.rows;
   const spriteFrameIndex =
     scrubRatio !== null
-      ? Math.min(spriteTotalFrames - 1, Math.max(0, Math.round(scrubRatio * spriteTotalFrames)))
+      ? Math.min(spriteTotalFrames - 1, Math.max(0, Math.round(scrubRatio * (spriteTotalFrames - 1))))
       : -1;
   const spriteCol = spriteFrameIndex >= 0 ? spriteFrameIndex % spriteGrid.cols : 0;
   const spriteRow = spriteFrameIndex >= 0 ? Math.floor(spriteFrameIndex / spriteGrid.cols) : 0;
@@ -312,6 +307,8 @@ function VideoCard({
         : 0;
   const isCustomThumbTime =
     typeof thumbnailTimeSec === "number" && Number.isFinite(thumbnailTimeSec);
+  const isManualThumb = isCustomThumbTime && !thumbnailAutoPicked;
+  const isAutoThumb = isCustomThumbTime && thumbnailAutoPicked;
 
   return (
     <div
@@ -526,10 +523,10 @@ function VideoCard({
                 e.stopPropagation();
                 onAddToQueue(video);
               }}
-              className={`flex h-7 w-7 items-center justify-center rounded-full backdrop-blur-md transition ${
+              className={`flex h-7 w-7 items-center justify-center rounded-full transition ${
                 isInQueue
                   ? "bg-indigo-600 text-white"
-                  : "bg-black/70 text-zinc-200 hover:bg-black/90 hover:text-white"
+                  : "bg-black/80 text-zinc-200 hover:bg-black/95 hover:text-white"
               }`}
               title={isInQueue ? "キューに追加済み" : "再生キューに追加"}
               aria-label="再生キューに追加"
@@ -546,10 +543,10 @@ function VideoCard({
                 e.stopPropagation();
                 onToggleFavorite(video.id);
               }}
-              className={`flex h-7 w-7 items-center justify-center rounded-full backdrop-blur-md transition ${
+              className={`flex h-7 w-7 items-center justify-center rounded-full transition ${
                 isFavorite
                   ? "bg-rose-600 text-white"
-                  : "bg-black/70 text-zinc-200 hover:bg-black/90"
+                  : "bg-black/80 text-zinc-200 hover:bg-black/95"
               }`}
               title={isFavorite ? "お気に入り解除" : "お気に入りに追加"}
               aria-label="お気に入り切替"
@@ -562,7 +559,7 @@ function VideoCard({
                 e.stopPropagation();
                 onEditTags(video);
               }}
-              className="flex h-7 w-7 items-center justify-center rounded-full bg-black/70 text-zinc-200 backdrop-blur-md transition hover:bg-black/90 hover:text-white"
+              className="flex h-7 w-7 items-center justify-center rounded-full bg-black/80 text-zinc-200 transition hover:bg-black/95 hover:text-white"
               title="ジャンル・タグを編集"
               aria-label="ジャンル編集"
             >
@@ -596,13 +593,23 @@ function VideoCard({
               onSelect(video, effectiveThumbTimeSec);
             }}
             className={`absolute bottom-2 left-2 inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold transition ${
-              isCustomThumbTime
+              isManualThumb
                 ? "bg-emerald-950/90 text-emerald-200 ring-1 ring-emerald-500/40 hover:bg-emerald-900"
-                : "bg-black/80 text-zinc-300 hover:bg-black/95 hover:text-white"
+                : isAutoThumb
+                  ? "bg-sky-950/90 text-sky-200 ring-1 ring-sky-500/30 hover:bg-sky-900"
+                  : "bg-black/80 text-zinc-300 hover:bg-black/95 hover:text-white"
             }`}
-            title={`サムネイルの位置 (${formatDuration(effectiveThumbTimeSec)}) から再生`}
+            title={
+              isManualThumb
+                ? `サムネイル変更済み (${formatDuration(effectiveThumbTimeSec)}) から再生`
+                : isAutoThumb
+                  ? `自動選定サムネイル (${formatDuration(effectiveThumbTimeSec)}) から再生`
+                  : `サムネイルの位置 (${formatDuration(effectiveThumbTimeSec)}) から再生`
+            }
           >
             <Camera className="h-2.5 w-2.5" />
+            {isManualThumb && <span className="font-sans">変更済み</span>}
+            {isAutoThumb && <span className="font-sans">自動</span>}
             <span>{formatDuration(effectiveThumbTimeSec)}</span>
           </button>
         )}
@@ -690,7 +697,7 @@ function VideoCard({
 
         {/* Genre pills (max 3 content + 1 creator/studio when collapsed, inline expandable) + tag modal trigger */}
         {(() => {
-          const { content, credits } = sortGenresForCard(genres);
+          const { content, credits } = sortedCardGenres;
           const maxContent = compact ? 2 : 3;
           const visibleContent = tagsExpanded ? content : content.slice(0, maxContent);
           const visibleCredits = tagsExpanded ? credits : credits.slice(0, 1);

@@ -37,43 +37,74 @@ function jsonResponse(data: unknown, status = 200): Response {
   });
 }
 
+function isPrivateIpv4(a: number, b: number): boolean {
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    a >= 224
+  );
+}
+
 function isPrivateOrBlockedHost(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
   if (
+    !host ||
     host === "localhost" ||
     host === "0.0.0.0" ||
     host.endsWith(".local") ||
     host.endsWith(".internal") ||
-    host.endsWith(".localhost") ||
-    host === "::1" ||
-    host.startsWith("fe80:") ||
-    host.startsWith("fc") ||
-    host.startsWith("fd")
+    host.endsWith(".localhost")
   ) {
     return true;
   }
 
-  const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (ipv4) {
-    const a = Number(ipv4[1]);
-    const b = Number(ipv4[2]);
+  if (host.includes(":")) {
     if (
-      a === 0 ||
-      a === 10 ||
-      a === 127 ||
-      (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168) ||
-      (a === 100 && b >= 64 && b <= 127) ||
-      a >= 224
+      host === "::" ||
+      host === "::1" ||
+      /^fe[89ab][0-9a-f]:/i.test(host) ||
+      /^f[cd][0-9a-f]{0,2}:/i.test(host) ||
+      host.startsWith("ff") ||
+      host.startsWith("64:ff9b:") ||
+      host.startsWith("100::")
     ) {
       return true;
     }
+    if (host.startsWith("::ffff:")) {
+      const tail = host.slice(7);
+      const mappedIpv4 = tail.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+      if (mappedIpv4) {
+        return isPrivateIpv4(Number(mappedIpv4[1]), Number(mappedIpv4[2]));
+      }
+      return true;
+    }
+  }
+
+  const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    return isPrivateIpv4(Number(ipv4[1]), Number(ipv4[2]));
   }
   if (/^\d+$/.test(host) || /^0x[0-9a-f]+$/i.test(host)) {
     return true;
   }
   return false;
+}
+
+function matchesDomain(host: string, domain: string): boolean {
+  return host === domain || host.endsWith(`.${domain}`);
+}
+
+function safeDecodeURIComponent(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
 }
 
 function parseSafePublicUrl(raw: string): URL | null {
@@ -93,17 +124,83 @@ async function fetchWithTimeout(
   init: RequestInit = {},
   timeoutMs = 7000
 ): Promise<Response> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await fetch(url, {
-      ...init,
-      redirect: "follow",
-      signal: controller.signal,
-    });
-  } finally {
-    clearTimeout(timer);
+  const initialUrl = parseSafePublicUrl(url);
+  if (!initialUrl) {
+    throw new Error("Blocked URL");
   }
+  let currentUrl = initialUrl;
+  const maxHops = 5;
+
+  for (let hop = 0; hop <= maxHops; hop += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let res: Response;
+    try {
+      res = await fetch(currentUrl.toString(), {
+        ...init,
+        redirect: "manual",
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get("location");
+      await res.body?.cancel().catch(() => undefined);
+      if (!location || hop === maxHops) {
+        throw new Error("Too many redirects");
+      }
+      let nextUrl: URL | null = null;
+      try {
+        nextUrl = parseSafePublicUrl(new URL(location, currentUrl).toString());
+      } catch {
+        nextUrl = null;
+      }
+      if (!nextUrl) {
+        throw new Error("Blocked redirect destination");
+      }
+      currentUrl = nextUrl;
+      continue;
+    }
+
+    return res;
+  }
+  throw new Error("Too many redirects");
+}
+
+async function readTextWithLimit(res: Response, maxBytes: number): Promise<string> {
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      if (total + value.byteLength > maxBytes) {
+        const remaining = maxBytes - total;
+        if (remaining > 0) {
+          chunks.push(value.subarray(0, remaining));
+          total += remaining;
+        }
+        await reader.cancel().catch(() => undefined);
+        break;
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    merged.set(c, offset);
+    offset += c.byteLength;
+  }
+  return new TextDecoder("utf-8").decode(merged);
 }
 
 function decodeEscapedUrl(raw: string): string {
@@ -125,11 +222,11 @@ function decodeHtmlEntities(text: string): string {
     .replace(/&#39;|&apos;/g, "'")
     .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
       const cp = parseInt(hex, 16);
-      return Number.isFinite(cp) ? String.fromCodePoint(cp) : "";
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
     })
     .replace(/&#(\d+);/g, (_, dec) => {
       const cp = parseInt(dec, 10);
-      return Number.isFinite(cp) ? String.fromCodePoint(cp) : "";
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
     })
     .trim();
 }
@@ -186,18 +283,21 @@ function sortStreams(streams: ExtractedStream[]): ExtractedStream[] {
 
 function extractYouTubeId(url: URL): string | null {
   const host = url.hostname.toLowerCase();
-  if (host === "youtu.be" || host.endsWith(".youtu.be")) {
-    return url.pathname.split("/").filter(Boolean)[0] ?? null;
-  }
-  if (host.includes("youtube.com") || host.includes("youtube-nocookie.com")) {
+  let candidate: string | null = null;
+  if (matchesDomain(host, "youtu.be")) {
+    candidate = url.pathname.split("/").filter(Boolean)[0] ?? null;
+  } else if (matchesDomain(host, "youtube.com") || matchesDomain(host, "youtube-nocookie.com")) {
     const v = url.searchParams.get("v");
-    if (v) return v;
-    const parts = url.pathname.split("/").filter(Boolean);
-    if (parts.length >= 2 && ["shorts", "embed", "live", "v"].includes(parts[0])) {
-      return parts[1];
+    if (v) {
+      candidate = v;
+    } else {
+      const parts = url.pathname.split("/").filter(Boolean);
+      if (parts.length >= 2 && ["shorts", "embed", "live", "v"].includes(parts[0])) {
+        candidate = parts[1];
+      }
     }
   }
-  return null;
+  return candidate && /^[A-Za-z0-9_-]{11}$/.test(candidate) ? candidate : null;
 }
 
 async function tryExtractYouTube(targetUrl: URL, videoId: string): Promise<ExtractedVideoInfo> {
@@ -208,56 +308,74 @@ async function tryExtractYouTube(targetUrl: URL, videoId: string): Promise<Extra
   let duration: number | undefined;
   const embedUrl = `https://www.youtube-nocookie.com/embed/${videoId}?autoplay=1&rel=0`;
 
-  try {
-    const oembedRes = await fetchWithTimeout(
-      `https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${videoId}`)}&format=json`,
-      {},
-      4000
-    );
-    if (oembedRes.ok) {
-      const oembed = (await oembedRes.json()) as { title?: string; thumbnail_url?: string };
-      if (oembed.title) title = oembed.title;
-      if (oembed.thumbnail_url) thumbnailUrl = oembed.thumbnail_url;
+  const oembedPromise = (async () => {
+    try {
+      const oembedRes = await fetchWithTimeout(
+        `https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${videoId}`)}&format=json`,
+        {},
+        4000
+      );
+      if (oembedRes.ok) {
+        return (await oembedRes.json()) as { title?: string; thumbnail_url?: string };
+      }
+      await oembedRes.body?.cancel().catch(() => undefined);
+    } catch {
+      // ignore
     }
-  } catch {
-    // ignore
-  }
+    return null;
+  })();
 
   const pipedApis = [
     "https://pipedapi.kavin.rocks",
     "https://pipedapi.adminforge.de",
     "https://api.piped.private.coffee",
   ];
-  for (const apiBase of pipedApis) {
-    try {
+
+  type PipedPayload = {
+    title?: string;
+    duration?: number;
+    thumbnailUrl?: string;
+    hls?: string;
+    videoStreams?: Array<{
+      url?: string;
+      quality?: string;
+      mimeType?: string;
+      videoOnly?: boolean;
+    }>;
+  };
+
+  const pipedPromise = Promise.any(
+    pipedApis.map(async (apiBase) => {
       const res = await fetchWithTimeout(`${apiBase}/streams/${videoId}`, {}, 4500);
-      if (!res.ok) continue;
-      const data = (await res.json()) as {
-        title?: string;
-        duration?: number;
-        thumbnailUrl?: string;
-        hls?: string;
-        videoStreams?: Array<{
-          url?: string;
-          quality?: string;
-          mimeType?: string;
-          videoOnly?: boolean;
-        }>;
-      };
-      if (data.title) title = data.title;
-      if (data.duration) duration = data.duration;
-      if (data.thumbnailUrl) thumbnailUrl = data.thumbnailUrl;
-      for (const vs of data.videoStreams ?? []) {
-        if (!vs.url || vs.videoOnly) continue;
-        const fmt = vs.mimeType?.includes("webm") ? "webm" : "mp4";
-        addStream(streams, seen, vs.url, vs.quality || "MP4", fmt);
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => undefined);
+        throw new Error(`HTTP ${res.status}`);
       }
-      if (data.hls) {
-        addStream(streams, seen, data.hls, "HLS Auto", "hls");
-      }
-      if (streams.length > 0) break;
-    } catch {
-      // try next instance
+      const data = (await res.json()) as PipedPayload;
+      const hasAny =
+        Boolean(data.hls) ||
+        Boolean(data.videoStreams?.some((vs) => vs.url && !vs.videoOnly));
+      if (!hasAny) throw new Error("No streams");
+      return data;
+    })
+  ).catch(() => null);
+
+  const [oembed, piped] = await Promise.all([oembedPromise, pipedPromise]);
+
+  if (oembed?.title) title = oembed.title;
+  if (oembed?.thumbnail_url) thumbnailUrl = oembed.thumbnail_url;
+
+  if (piped) {
+    if (piped.title) title = piped.title;
+    if (piped.duration) duration = piped.duration;
+    if (piped.thumbnailUrl) thumbnailUrl = piped.thumbnailUrl;
+    for (const vs of piped.videoStreams ?? []) {
+      if (!vs.url || vs.videoOnly) continue;
+      const fmt = vs.mimeType?.includes("webm") ? "webm" : "mp4";
+      addStream(streams, seen, vs.url, vs.quality || "MP4", fmt);
+    }
+    if (piped.hls) {
+      addStream(streams, seen, piped.hls, "HLS Auto", "hls");
     }
   }
 
@@ -589,11 +707,11 @@ async function tryExtractVimeo(targetUrl: URL): Promise<ExtractedVideoInfo | nul
   };
 }
 
-function buildKnownEmbedUrl(url: URL): { site: string; embedUrl?: string } {
+function buildKnownEmbedUrl(url: URL, embedParentHost: string): { site: string; embedUrl?: string } {
   const host = url.hostname.toLowerCase();
   const path = url.pathname;
 
-  if (host.includes("nicovideo.jp") || host.includes("nico.ms")) {
+  if (matchesDomain(host, "nicovideo.jp") || matchesDomain(host, "nico.ms")) {
     const m = url.href.match(/(sm\d+|so\d+|nm\d+)/);
     if (m) {
       return {
@@ -602,7 +720,7 @@ function buildKnownEmbedUrl(url: URL): { site: string; embedUrl?: string } {
       };
     }
   }
-  if (host.includes("xvideos")) {
+  if (matchesDomain(host, "xvideos.com") || host.includes(".xvideos.")) {
     const m = path.match(/video\.([a-z0-9]+)/i) ?? path.match(/video(\d+)/i);
     if (m) {
       return {
@@ -611,16 +729,16 @@ function buildKnownEmbedUrl(url: URL): { site: string; embedUrl?: string } {
       };
     }
   }
-  if (host.includes("pornhub")) {
+  if (matchesDomain(host, "pornhub.com") || matchesDomain(host, "pornhubpremium.com")) {
     const vk = url.searchParams.get("viewkey");
-    if (vk) {
+    if (vk && /^[A-Za-z0-9_-]{4,64}$/.test(vk)) {
       return {
         site: "Pornhub",
-        embedUrl: `https://www.pornhub.com/embed/${vk}`,
+        embedUrl: `https://www.pornhub.com/embed/${encodeURIComponent(vk)}`,
       };
     }
   }
-  if (host.includes("spankbang")) {
+  if (matchesDomain(host, "spankbang.com")) {
     const m = path.match(/^\/([a-z0-9]+)\//i);
     if (m) {
       return {
@@ -629,7 +747,7 @@ function buildKnownEmbedUrl(url: URL): { site: string; embedUrl?: string } {
       };
     }
   }
-  if (host.includes("xhamster")) {
+  if (matchesDomain(host, "xhamster.com")) {
     const m = path.match(/-(\d+)$/) ?? path.match(/\/videos\/[^/]+-xh([a-z0-9]+)/i);
     if (m) {
       return {
@@ -638,7 +756,7 @@ function buildKnownEmbedUrl(url: URL): { site: string; embedUrl?: string } {
       };
     }
   }
-  if (host.includes("bilibili.com")) {
+  if (matchesDomain(host, "bilibili.com")) {
     const bv = path.match(/\/(BV[0-9A-Za-z]+)/);
     if (bv) {
       return {
@@ -647,12 +765,12 @@ function buildKnownEmbedUrl(url: URL): { site: string; embedUrl?: string } {
       };
     }
   }
-  if (host.includes("twitch.tv")) {
+  if (matchesDomain(host, "twitch.tv")) {
     const vid = path.match(/\/videos\/(\d+)/);
     if (vid) {
       return {
         site: "Twitch",
-        embedUrl: `https://player.twitch.tv/?video=${vid[1]}&parent=localhost`,
+        embedUrl: `https://player.twitch.tv/?video=${vid[1]}&parent=${encodeURIComponent(embedParentHost || "localhost")}`,
       };
     }
   }
@@ -708,7 +826,7 @@ function extractStreamsAndMetaFromHtml(html: string, pageUrl: URL): {
     { re: /setVideoUrlHigh\(\s*['"]([^'"]+)['"]\s*\)/gi, quality: "High MP4", format: "mp4" },
     { re: /setVideoUrlLow\(\s*['"]([^'"]+)['"]\s*\)/gi, quality: "SD MP4", format: "mp4" },
     { re: /html5player\.setVideoUrl(?:1080p|720p)\(\s*['"]([^'"]+)['"]\s*\)/gi, quality: "HD MP4", format: "mp4" },
-    { re: /"(?:videoUrl|contentUrl|file|src|url|hlsUrl|stream_url)"\s*:\s*"(https?:[^"\\]*(?:\\\/[^"\\]*)*\.(?:mp4|m3u8|webm)[^"\\]*)"/gi, quality: "Stream" },
+    { re: /"(?:videoUrl|contentUrl|file|src|url|hlsUrl|stream_url)"\s*:\s*"(https?:[^"\s<>]{4,2000}\.(?:mp4|m3u8|webm)[^"\s<>]{0,500})"/gi, quality: "Stream" },
     { re: /'(?:1080p|720p|480p|360p|240p)'\s*:\s*\[\s*['"]([^'"]+)['"]/gi, quality: "Quality Stream" },
     { re: /<source[^>]+src=["']([^"']+)["']/gi, quality: "Source" },
     { re: /<video[^>]+src=["']([^"']+)["']/gi, quality: "Video" },
@@ -755,8 +873,8 @@ function extractStreamsAndMetaFromHtml(html: string, pageUrl: URL): {
   };
 }
 
-async function tryGenericHtmlExtract(targetUrl: URL): Promise<ExtractedVideoInfo> {
-  const known = buildKnownEmbedUrl(targetUrl);
+async function tryGenericHtmlExtract(targetUrl: URL, embedParentHost: string): Promise<ExtractedVideoInfo> {
+  const known = buildKnownEmbedUrl(targetUrl, embedParentHost);
   const streams: ExtractedStream[] = [];
   let title = known.site;
   let thumbnailUrl: string | undefined;
@@ -779,26 +897,30 @@ async function tryGenericHtmlExtract(targetUrl: URL): Promise<ExtractedVideoInfo
     if (res.ok) {
       const contentType = res.headers.get("content-type") ?? "";
       if (contentType.startsWith("video/") || contentType.includes("mpegurl")) {
+        await res.body?.cancel().catch(() => undefined);
         const seen = new Set<string>();
         addStream(streams, seen, res.url || targetUrl.toString(), "Direct");
         return {
           sourceUrl: targetUrl.toString(),
           site: known.site,
-          title: decodeURIComponent(targetUrl.pathname.split("/").pop() || "Video"),
+          title: safeDecodeURIComponent(targetUrl.pathname.split("/").pop() || "Video"),
           refererOrigin: targetUrl.origin,
           streams,
         };
       }
       if (contentType.includes("html") || contentType.includes("text/plain") || !contentType) {
-        const rawText = await res.text();
-        const cappedHtml = rawText.slice(0, 1_800_000);
+        const cappedHtml = await readTextWithLimit(res, 1_500_000);
         const finalUrl = parseSafePublicUrl(res.url || targetUrl.toString()) ?? targetUrl;
         const parsed = extractStreamsAndMetaFromHtml(cappedHtml, finalUrl);
         if (parsed.title) title = parsed.title;
         if (parsed.thumbnailUrl) thumbnailUrl = parsed.thumbnailUrl;
         if (!embedUrl && parsed.embedUrl) embedUrl = parsed.embedUrl;
         streams.push(...parsed.streams);
+      } else {
+        await res.body?.cancel().catch(() => undefined);
       }
+    } else {
+      await res.body?.cancel().catch(() => undefined);
     }
   } catch {
     // ignore fetch error; may still have embedUrl
@@ -820,69 +942,83 @@ async function tryGenericHtmlExtract(targetUrl: URL): Promise<ExtractedVideoInfo
 }
 
 export async function onRequest(context: { request: Request }): Promise<Response> {
-  if (context.request.method === "OPTIONS") {
-    return new Response(null, { status: 204, headers: CORS_HEADERS });
-  }
-  if (context.request.method !== "GET") {
-    return jsonResponse({ error: "Method not allowed" }, 405);
-  }
+  try {
+    if (context.request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+    if (context.request.method !== "GET") {
+      return jsonResponse({ error: "Method not allowed" }, 405);
+    }
 
-  const reqUrl = new URL(context.request.url);
-  const rawTarget = reqUrl.searchParams.get("url") ?? "";
-  const targetUrl = parseSafePublicUrl(rawTarget);
-  if (!targetUrl) {
-    return jsonResponse({ error: "有効な http:// または https:// URL を指定してください。" }, 400);
+    const reqUrl = new URL(context.request.url);
+    const rawTarget = reqUrl.searchParams.get("url") ?? "";
+    const targetUrl = parseSafePublicUrl(rawTarget);
+    if (!targetUrl) {
+      return jsonResponse({ error: "有効な http:// または https:// URL を指定してください。" }, 400);
+    }
+
+    const host = targetUrl.hostname.toLowerCase();
+
+    // Direct video / HLS file link
+    if (/\.(?:mp4|m3u8|webm|mov)(?:$|[?#])/i.test(targetUrl.pathname)) {
+      const fileName = safeDecodeURIComponent(
+        targetUrl.pathname.split("/").pop() || "External Video"
+      );
+      return jsonResponse({
+        sourceUrl: targetUrl.toString(),
+        site: host.replace(/^www\./, ""),
+        title: fileName.replace(/\.[^.]+$/, "") || "External Video",
+        refererOrigin: targetUrl.origin,
+        streams: [
+          {
+            url: targetUrl.toString(),
+            quality: "Direct",
+            format: inferStreamFormat(targetUrl.toString()),
+          },
+        ],
+      } satisfies ExtractedVideoInfo);
+    }
+
+    const ytId = extractYouTubeId(targetUrl);
+    if (ytId) {
+      return jsonResponse(await tryExtractYouTube(targetUrl, ytId));
+    }
+
+    if (
+      matchesDomain(host, "x.com") ||
+      matchesDomain(host, "twitter.com") ||
+      matchesDomain(host, "vxtwitter.com") ||
+      matchesDomain(host, "fxtwitter.com")
+    ) {
+      const xResult = await tryExtractTwitter(targetUrl);
+      if (xResult) return jsonResponse(xResult);
+    }
+
+    if (matchesDomain(host, "tiktok.com")) {
+      const ttResult = await tryExtractTikTok(targetUrl);
+      if (ttResult) return jsonResponse(ttResult);
+    }
+
+    if (matchesDomain(host, "reddit.com") || matchesDomain(host, "redd.it")) {
+      const rdResult = await tryExtractReddit(targetUrl);
+      if (rdResult) return jsonResponse(rdResult);
+    }
+
+    if (matchesDomain(host, "dailymotion.com") || matchesDomain(host, "dai.ly")) {
+      const dmResult = await tryExtractDailymotion(targetUrl);
+      if (dmResult) return jsonResponse(dmResult);
+    }
+
+    if (matchesDomain(host, "vimeo.com")) {
+      const vmResult = await tryExtractVimeo(targetUrl);
+      if (vmResult) return jsonResponse(vmResult);
+    }
+
+    return jsonResponse(await tryGenericHtmlExtract(targetUrl, reqUrl.hostname));
+  } catch (err) {
+    return jsonResponse(
+      { error: `解析エラー: ${err instanceof Error ? err.message : "unknown"}` },
+      500
+    );
   }
-
-  const host = targetUrl.hostname.toLowerCase();
-
-  // Direct video / HLS file link
-  if (/\.(?:mp4|m3u8|webm|mov)(?:$|[?#])/i.test(targetUrl.pathname)) {
-    const fileName = decodeURIComponent(targetUrl.pathname.split("/").pop() || "External Video");
-    return jsonResponse({
-      sourceUrl: targetUrl.toString(),
-      site: host.replace(/^www\./, ""),
-      title: fileName.replace(/\.[^.]+$/, "") || "External Video",
-      refererOrigin: targetUrl.origin,
-      streams: [
-        {
-          url: targetUrl.toString(),
-          quality: "Direct",
-          format: inferStreamFormat(targetUrl.toString()),
-        },
-      ],
-    } satisfies ExtractedVideoInfo);
-  }
-
-  const ytId = extractYouTubeId(targetUrl);
-  if (ytId) {
-    return jsonResponse(await tryExtractYouTube(targetUrl, ytId));
-  }
-
-  if (host.includes("x.com") || host.includes("twitter.com") || host.includes("vxtwitter") || host.includes("fxtwitter")) {
-    const xResult = await tryExtractTwitter(targetUrl);
-    if (xResult) return jsonResponse(xResult);
-  }
-
-  if (host.includes("tiktok.com")) {
-    const ttResult = await tryExtractTikTok(targetUrl);
-    if (ttResult) return jsonResponse(ttResult);
-  }
-
-  if (host.includes("reddit.com") || host.includes("redd.it")) {
-    const rdResult = await tryExtractReddit(targetUrl);
-    if (rdResult) return jsonResponse(rdResult);
-  }
-
-  if (host.includes("dailymotion.com") || host.includes("dai.ly")) {
-    const dmResult = await tryExtractDailymotion(targetUrl);
-    if (dmResult) return jsonResponse(dmResult);
-  }
-
-  if (host.includes("vimeo.com")) {
-    const vmResult = await tryExtractVimeo(targetUrl);
-    if (vmResult) return jsonResponse(vmResult);
-  }
-
-  return jsonResponse(await tryGenericHtmlExtract(targetUrl));
 }

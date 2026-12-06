@@ -1,5 +1,6 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { HorizontalShelf } from "./HorizontalShelf";
@@ -62,6 +63,7 @@ import { unlockVaultWithPassphrase } from "@/lib/crypto";
 import {
   buildDriveMediaUrl,
   clearMangaPageCache,
+  clearPlaylistCache,
   clearThumbnailCache,
   driveFetchCachedThumbnailUrl,
   EMPTY_STRING_ARRAY,
@@ -145,14 +147,28 @@ import type {
   VideoUserMeta,
   ViewMode,
 } from "@/lib/types";
-import { isLikelyExternalUrlInput } from "@/lib/externalVideo";
-import ExternalUrlModal from "./ExternalUrlModal";
-import MangaReaderModal from "./MangaReaderModal";
-import TagEditorModal from "./TagEditorModal";
-import UploadVideoModal from "./UploadVideoModal";
 import VideoCard from "./VideoCard";
 import VideoListRow from "./VideoListRow";
-import VideoPlayerModal from "./VideoPlayerModal";
+
+// Code-split heavy modals (hls.js, fflate, players, uploaders) out of the initial Home JS bundle!
+const VideoPlayerModal = dynamic(() => import("./VideoPlayerModal"), { ssr: false });
+const MangaReaderModal = dynamic(() => import("./MangaReaderModal"), { ssr: false });
+const UploadVideoModal = dynamic(() => import("./UploadVideoModal"), { ssr: false });
+const ExternalUrlModal = dynamic(() => import("./ExternalUrlModal"), { ssr: false });
+const TagEditorModal = dynamic(() => import("./TagEditorModal"), { ssr: false });
+
+const EMPTY_VIDEO_ARRAY: VaultVideoItem[] = [];
+
+function isLikelyExternalUrlInput(raw: string): boolean {
+  const t = raw.trim();
+  if (!/^https?:\/\/\S+/i.test(t)) return false;
+  try {
+    const u = new URL(t);
+    return u.protocol === "http:" || u.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
 
 const ENV_CLIENT_ID = process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID ?? "";
 const ENV_FOLDER_ID = process.env.NEXT_PUBLIC_VAULT_FOLDER_ID ?? "";
@@ -495,10 +511,20 @@ export default function VaultStreamApp() {
     }
   }, [activeVideo, activeManga, progressMap]);
 
+  const queueToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    return () => {
+      if (queueToastTimerRef.current) clearTimeout(queueToastTimerRef.current);
+      if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
+    };
+  }, []);
+
   const showQueueToast = useCallback((message: string) => {
     setQueueToast(message);
-    setTimeout(() => {
+    if (queueToastTimerRef.current) clearTimeout(queueToastTimerRef.current);
+    queueToastTimerRef.current = setTimeout(() => {
       setQueueToast((cur) => (cur === message ? null : cur));
+      queueToastTimerRef.current = null;
     }, 2400);
   }, []);
 
@@ -1204,6 +1230,7 @@ export default function VaultStreamApp() {
     clearSavedPassphrase();
     clearThumbnailCache(true);
     clearMangaPageCache();
+    clearPlaylistCache();
     clearSegmentCache();
     clearCachedVideoList(folderId);
     clearCachedVaultConfig(folderId);
@@ -1246,6 +1273,7 @@ export default function VaultStreamApp() {
     clearSavedPassphrase();
     clearThumbnailCache(false);
     clearMangaPageCache();
+    clearPlaylistCache();
     clearSegmentCache();
     clearCachedVideoList(folderId);
     clearCachedVaultConfig(folderId);
@@ -1578,11 +1606,24 @@ export default function VaultStreamApp() {
     [updateUserData]
   );
 
+  const prevVideoGenresMapRef = useRef<Record<string, string[]>>({});
   const videoGenresMap = useMemo(() => {
+    const prev = prevVideoGenresMapRef.current;
     const map: Record<string, string[]> = {};
     for (const v of videos) {
-      map[v.id] = getEffectiveGenres(v, userMetaMap[v.id], useAutoGenres, customGenres);
+      const nextGenres = getEffectiveGenres(v, userMetaMap[v.id], useAutoGenres, customGenres);
+      const oldGenres = prev[v.id];
+      if (
+        oldGenres &&
+        oldGenres.length === nextGenres.length &&
+        oldGenres.every((g, idx) => g === nextGenres[idx])
+      ) {
+        map[v.id] = oldGenres;
+      } else {
+        map[v.id] = nextGenres;
+      }
     }
+    prevVideoGenresMapRef.current = map;
     return map;
   }, [videos, userMetaMap, useAutoGenres, customGenres]);
 
@@ -2328,21 +2369,22 @@ export default function VaultStreamApp() {
   // Automatic local Manga <-> Anime title pairing (zero external API calls)
   const crossMedia = useMemo(() => buildCrossMediaIndex(videos), [videos]);
 
-  // Continue watching rail (YouTube style)
+  // Continue watching rail (YouTube style — uses recProgressSnapshot so playback ticks don't re-sort Home)
   const continueWatchingVideos = useMemo(() => {
     return videos
       .filter((v) => {
-        const p = progressMap[v.id];
+        const p = recProgressSnapshot[v.id];
         if (!p || p.currentTime <= 5) return false;
         if (p.duration > 0 && p.currentTime >= p.duration - 10) return false;
         return true;
       })
       .sort(
         (a, b) =>
-          (progressMap[b.id]?.updatedAt ?? 0) - (progressMap[a.id]?.updatedAt ?? 0)
+          (recProgressSnapshot[b.id]?.updatedAt ?? 0) -
+          (recProgressSnapshot[a.id]?.updatedAt ?? 0)
       )
       .slice(0, 10);
-  }, [videos, progressMap]);
+  }, [videos, recProgressSnapshot]);
 
   // YouTube-style personalized recommendation ranker (uses recProgressSnapshot so playback doesn't thrash Home)
   const recommendationData = useMemo(() => {
@@ -2952,19 +2994,19 @@ export default function VaultStreamApp() {
   ]);
 
   const { seriesVideos, nextSeriesVideo, relatedVideos } = useMemo(() => {
-    if (!activeVideo) return { seriesVideos: [], nextSeriesVideo: null, relatedVideos: [] };
+    if (!activeVideo) return { seriesVideos: EMPTY_VIDEO_ARRAY, nextSeriesVideo: null, relatedVideos: EMPTY_VIDEO_ARRAY };
     return findSeriesAndRelatedVideos(
       activeVideo,
       videos,
       videoGenresMap,
       12,
-      progressMap,
+      recProgressSnapshot,
       userMetaMap
     );
-  }, [activeVideo, videos, videoGenresMap, progressMap, userMetaMap]);
+  }, [activeVideo, videos, videoGenresMap, recProgressSnapshot, userMetaMap]);
 
   const seriesManga = useMemo(() => {
-    if (!activeManga) return [];
+    if (!activeManga) return EMPTY_VIDEO_ARRAY;
     return findSeriesManga(activeManga, videos);
   }, [activeManga, videos]);
 
@@ -2976,23 +3018,55 @@ export default function VaultStreamApp() {
 
   const effectiveViewMode: ViewMode = navSection === "files" ? "list" : viewMode;
 
+  const favoriteCount = useMemo(() => {
+    let count = 0;
+    for (const m of Object.values(userMetaMap)) {
+      if (m?.favorite) count += 1;
+    }
+    return count;
+  }, [userMetaMap]);
+
   const navItems: Array<{
     id: NavSection;
     label: string;
     icon: typeof Home;
     badge?: number;
-  }> = [
-    { id: "home", label: "ホーム", icon: Home, badge: videos.length || undefined },
-    { id: "genres", label: "ジャンル", icon: Hash, badge: customGenres.length || undefined },
-    {
-      id: "favorites",
-      label: "お気に入り",
-      icon: Heart,
-      badge: Object.values(userMetaMap).filter((m) => m.favorite).length || undefined,
+  }> = useMemo(
+    () => [
+      { id: "home", label: "ホーム", icon: Home, badge: videos.length || undefined },
+      { id: "genres", label: "ジャンル", icon: Hash, badge: customGenres.length || undefined },
+      {
+        id: "favorites",
+        label: "お気に入り",
+        icon: Heart,
+        badge: favoriteCount || undefined,
+      },
+      { id: "history", label: "履歴", icon: History },
+      { id: "files", label: "ファイル", icon: FolderOpen },
+    ],
+    [videos.length, customGenres.length, favoriteCount]
+  );
+
+  const handleToggleMangaSplit = useCallback(() => setMangaSplitMode((prev) => !prev), []);
+  const handleEnableMangaSplit = useCallback(() => setMangaSplitMode(true), []);
+  const handleCloseManga = useCallback(() => setActiveManga(null), []);
+  const handleCloseUploadModal = useCallback(() => setUploadModalOpen(false), []);
+  const handleCloseExternalUrlModal = useCallback(() => setExternalUrlModalOpen(false), []);
+  const handleCloseTagEditor = useCallback(() => setEditingTagsVideo(null), []);
+  const handleVaultInitialized = useCallback((cfg: VaultConfig, key: CryptoKey) => {
+    setVaultConfig(cfg);
+    setMasterKey(key);
+  }, []);
+  const handleExternalVideoSavedToVault = useCallback(
+    (item: VaultVideoItem) => handleVideosUploaded([item]),
+    [handleVideosUploaded]
+  );
+  const handleDeleteSingleVideo = useCallback(
+    (v: VaultVideoItem) => {
+      void handleDeleteVaultItems([v]);
     },
-    { id: "history", label: "履歴", icon: History },
-    { id: "files", label: "ファイル", icon: FolderOpen },
-  ];
+    [handleDeleteVaultItems]
+  );
 
   const refreshDiskCacheStats = useCallback(async () => {
     const stats = await getDiskCacheStats();
@@ -3015,6 +3089,7 @@ export default function VaultStreamApp() {
     cacheBuildControllerRef.current?.abort();
     clearThumbnailCache(true);
     clearMangaPageCache();
+    clearPlaylistCache();
     clearSegmentCache();
     await clearAllThumbDbCache();
     await refreshDiskCacheStats();
@@ -3328,12 +3403,15 @@ export default function VaultStreamApp() {
 
       // 8 parallel HTTP/2 streams saturate Wi-Fi cleanly while keeping iPad memory flat!
       const CONCURRENCY = 8;
-      await Promise.all(Array.from({ length: CONCURRENCY }, () => worker()));
-      clearInterval(uiTimer);
-      cacheBuildControllerRef.current = null;
+      try {
+        await Promise.all(Array.from({ length: CONCURRENCY }, () => worker()));
+      } finally {
+        clearInterval(uiTimer);
+        cacheBuildControllerRef.current = null;
+      }
 
       await trimDiskCacheToLimit().catch(() => undefined);
-      await refreshDiskCacheStats();
+      await refreshDiskCacheStats().catch(() => undefined);
 
       const wasAborted = cacheBuildAbortRef.current;
       setCacheBuildState((prev) => ({
@@ -5276,10 +5354,10 @@ export default function VaultStreamApp() {
           initialStartNonce={startTimeNonce}
           thumbnailTimeSec={userMetaMap[activeVideo.id]?.thumbnailTimeSec}
           hasActiveManga={Boolean(activeManga)}
-          linkedManga={crossMedia.linkedById[activeVideo.id] ?? []}
+          linkedManga={crossMedia.linkedById[activeVideo.id] ?? EMPTY_VIDEO_ARRAY}
           splitWithManga={mangaSplitMode}
-          onToggleSplitWithManga={() => setMangaSplitMode((prev) => !prev)}
-          onEnableSplitWithManga={() => setMangaSplitMode(true)}
+          onToggleSplitWithManga={handleToggleMangaSplit}
+          onEnableSplitWithManga={handleEnableMangaSplit}
           onClose={handleClosePlayer}
           onSelectVideo={handlePlayVideo}
           onSelectQueueIndex={handleSelectQueueIndex}
@@ -5302,7 +5380,7 @@ export default function VaultStreamApp() {
         <MangaReaderModal
           manga={activeManga}
           allVideos={videos}
-          linkedVideos={crossMedia.linkedById[activeManga.id] ?? []}
+          linkedVideos={crossMedia.linkedById[activeManga.id] ?? EMPTY_VIDEO_ARRAY}
           seriesManga={seriesManga}
           relatedWorks={relatedMangaWorks}
           onSelectManga={openManga}
@@ -5319,8 +5397,8 @@ export default function VaultStreamApp() {
           hasActiveVideo={Boolean(activeVideo)}
           activeVideoTitle={activeVideo?.title}
           splitWithVideo={mangaSplitMode}
-          onToggleSplitWithVideo={() => setMangaSplitMode((prev) => !prev)}
-          onEnableSplitWithVideo={() => setMangaSplitMode(true)}
+          onToggleSplitWithVideo={handleToggleMangaSplit}
+          onEnableSplitWithVideo={handleEnableMangaSplit}
           onSelectVideo={handlePlayVideo}
           onToggleFavorite={handleToggleFavorite}
           onEditTags={setEditingTagsVideo}
@@ -5328,7 +5406,7 @@ export default function VaultStreamApp() {
           onThumbnailUpdated={handleThumbnailUpdated}
           thumbVersions={thumbVersions}
           onAuthExpired={handleAuthExpired}
-          onClose={() => setActiveManga(null)}
+          onClose={handleCloseManga}
         />
       )}
 
@@ -5339,13 +5417,10 @@ export default function VaultStreamApp() {
           accessToken={accessToken}
           vaultConfig={vaultConfig}
           masterKey={masterKey}
-          onVaultInitialized={(cfg, key) => {
-            setVaultConfig(cfg);
-            setMasterKey(key);
-          }}
+          onVaultInitialized={handleVaultInitialized}
           onUploaded={handleVideosUploaded}
           onAuthExpired={handleAuthExpired}
-          onClose={() => setUploadModalOpen(false)}
+          onClose={handleCloseUploadModal}
         />
       )}
 
@@ -5357,12 +5432,9 @@ export default function VaultStreamApp() {
           rootFolderId={folderId.trim()}
           vaultConfig={vaultConfig}
           masterKey={masterKey}
-          onVaultInitialized={(cfg, key) => {
-            setVaultConfig(cfg);
-            setMasterKey(key);
-          }}
-          onVideoSavedToVault={(item) => handleVideosUploaded([item])}
-          onClose={() => setExternalUrlModalOpen(false)}
+          onVaultInitialized={handleVaultInitialized}
+          onVideoSavedToVault={handleExternalVideoSavedToVault}
+          onClose={handleCloseExternalUrlModal}
         />
       )}
 
@@ -5374,9 +5446,9 @@ export default function VaultStreamApp() {
           customGenres={customGenres}
           onToggleGenre={handleToggleVideoGenre}
           onAddCustomGenre={handleAddCustomGenreToVideo}
-          onDeleteVideo={(v) => void handleDeleteVaultItems([v])}
+          onDeleteVideo={handleDeleteSingleVideo}
           deleting={deletingItems}
-          onClose={() => setEditingTagsVideo(null)}
+          onClose={handleCloseTagEditor}
         />
       )}
 

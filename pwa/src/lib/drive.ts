@@ -48,6 +48,7 @@ declare global {
             client_id: string;
             scope: string;
             callback: (response: TokenResponse) => void;
+            error_callback?: (error: { type?: string; message?: string }) => void;
           }) => TokenClient;
           revoke: (token: string, done?: () => void) => void;
         };
@@ -80,7 +81,7 @@ export function loadGoogleIdentityScript(): Promise<void> {
     return gisLoadPromise;
   }
 
-  gisLoadPromise = new Promise<void>((resolve, reject) => {
+  const pending = new Promise<void>((resolve, reject) => {
     const existing = document.querySelector<HTMLScriptElement>(
       'script[src="https://accounts.google.com/gsi/client"]'
     );
@@ -88,7 +89,10 @@ export function loadGoogleIdentityScript(): Promise<void> {
       existing.addEventListener("load", () => resolve(), { once: true });
       existing.addEventListener(
         "error",
-        () => reject(new Error("Google Identity Services の読み込みに失敗しました")),
+        () => {
+          existing.remove();
+          reject(new Error("Google Identity Services の読み込みに失敗しました"));
+        },
         { once: true }
       );
       return;
@@ -99,12 +103,20 @@ export function loadGoogleIdentityScript(): Promise<void> {
     script.async = true;
     script.defer = true;
     script.onload = () => resolve();
-    script.onerror = () =>
+    script.onerror = () => {
+      script.remove();
       reject(new Error("Google Identity Services の読み込みに失敗しました"));
+    };
     document.head.appendChild(script);
+  }).catch((err) => {
+    if (gisLoadPromise === pending) {
+      gisLoadPromise = null;
+    }
+    throw err;
   });
 
-  return gisLoadPromise;
+  gisLoadPromise = pending;
+  return pending;
 }
 
 export async function requestGoogleAccessToken(
@@ -120,12 +132,24 @@ export async function requestGoogleAccessToken(
       return;
     }
 
+    let settled = false;
+    const finishResolve = (val: { accessToken: string; expiresAt: number }) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+    const finishReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
     const client = oauth2.initTokenClient({
       client_id: clientId,
       scope: DRIVE_SCOPE,
       callback: (response: TokenResponse) => {
         if (response.error || !response.access_token) {
-          reject(
+          finishReject(
             new Error(
               response.error_description ||
                 response.error ||
@@ -135,10 +159,19 @@ export async function requestGoogleAccessToken(
           return;
         }
         const expiresInSec = response.expires_in ?? 3500;
-        resolve({
+        finishResolve({
           accessToken: response.access_token,
           expiresAt: Date.now() + expiresInSec * 1000,
         });
+      },
+      error_callback: (err) => {
+        const msg =
+          err?.type === "popup_closed"
+            ? "Google ログインがキャンセルされました"
+            : err?.type === "popup_failed_to_open"
+              ? "ポップアップがブロックされました。ブラウザのポップアップ許可を確認してください"
+              : err?.message || "Google ログインに失敗しました";
+        finishReject(new Error(msg));
       },
     });
 
@@ -154,17 +187,46 @@ export function revokeGoogleAccessToken(accessToken: string): void {
   }
 }
 
+async function fetchWithRetry(
+  url: string,
+  init: RequestInit,
+  maxAttempts = 3
+): Promise<Response> {
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      const response = await fetch(url, init);
+      if (response.status === 401) {
+        throw new Error("AUTH_EXPIRED");
+      }
+      if (
+        (response.status === 429 || response.status >= 500) &&
+        attempt < maxAttempts
+      ) {
+        await response.body?.cancel().catch(() => undefined);
+        const waitMs = 300 * Math.pow(2, attempt - 1) + Math.floor(Math.random() * 150);
+        await new Promise((r) => setTimeout(r, waitMs));
+        continue;
+      }
+      return response;
+    } catch (err) {
+      if (err instanceof Error && err.message === "AUTH_EXPIRED") throw err;
+      lastErr = err;
+      if (attempt === maxAttempts) throw err;
+      const waitMs = 300 * Math.pow(2, attempt - 1) + Math.floor(Math.random() * 150);
+      await new Promise((r) => setTimeout(r, waitMs));
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error("Drive API request failed");
+}
+
 async function driveFetchJson<T>(url: string, accessToken: string): Promise<T> {
-  const response = await fetch(url, {
+  const response = await fetchWithRetry(url, {
     cache: "no-store",
     headers: {
       Authorization: `Bearer ${accessToken}`,
     },
   });
-
-  if (response.status === 401) {
-    throw new Error("AUTH_EXPIRED");
-  }
 
   if (!response.ok) {
     const body = await response.text().catch(() => "");
@@ -179,16 +241,13 @@ export async function driveFetchBytes(
   accessToken: string
 ): Promise<Uint8Array> {
   const url = `${DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}?alt=media`;
-  const response = await fetch(url, {
+  const response = await fetchWithRetry(url, {
     cache: "no-store",
     headers: {
       Authorization: `Bearer ${accessToken}`,
     },
   });
 
-  if (response.status === 401) {
-    throw new Error("AUTH_EXPIRED");
-  }
   if (!response.ok) {
     throw new Error(`ファイルの取得に失敗しました (${response.status})`);
   }
@@ -256,9 +315,21 @@ function releaseThumbSlot(): void {
   if (next) next();
 }
 
+function isMobileOrTouchDevice(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent || "";
+  return (
+    /iPad|iPhone|iPod|Android|Mobile/i.test(ua) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)
+  );
+}
+
+const MAX_THUMB_CACHE = isMobileOrTouchDevice() ? 220 : 400;
+const MAX_SPRITE_GRID_CACHE = 200;
 const thumbCache = new Map<string, Promise<string>>();
 const thumbResolvedUrls = new Map<string, string>();
 const spriteGridCache = new Map<string, { cols: number; rows: number }>();
+let thumbCacheGeneration = 0;
 
 export const EMPTY_STRING_ARRAY: string[] = [];
 
@@ -272,11 +343,41 @@ export function setCachedSpriteGrid(
   spriteUrl: string,
   grid: { cols: number; rows: number }
 ): void {
+  if (spriteGridCache.has(spriteUrl)) {
+    spriteGridCache.delete(spriteUrl);
+  }
   spriteGridCache.set(spriteUrl, grid);
+  while (spriteGridCache.size > MAX_SPRITE_GRID_CACHE) {
+    const oldestKey = spriteGridCache.keys().next().value;
+    if (!oldestKey) break;
+    spriteGridCache.delete(oldestKey);
+  }
 }
 
 function makeThumbCacheKey(fileId: string, encrypted: boolean, modifiedTime?: string): string {
   return `${fileId}:${encrypted ? "enc" : "raw"}:${modifiedTime ?? ""}`;
+}
+
+function evictThumbCacheIfNeeded(): void {
+  while (thumbCache.size > MAX_THUMB_CACHE) {
+    const oldestKey = thumbCache.keys().next().value;
+    if (!oldestKey) break;
+    const oldestPromise = thumbCache.get(oldestKey);
+    const oldestUrl = thumbResolvedUrls.get(oldestKey);
+    thumbCache.delete(oldestKey);
+    thumbResolvedUrls.delete(oldestKey);
+    if (oldestUrl) {
+      spriteGridCache.delete(oldestUrl);
+      URL.revokeObjectURL(oldestUrl);
+    } else if (oldestPromise) {
+      oldestPromise
+        .then((u) => {
+          spriteGridCache.delete(u);
+          URL.revokeObjectURL(u);
+        })
+        .catch(() => undefined);
+    }
+  }
 }
 
 export function getSyncCachedThumbnailUrl(
@@ -285,8 +386,17 @@ export function getSyncCachedThumbnailUrl(
   modifiedTime?: string
 ): string | null {
   if (!fileId) return null;
-  const exact = thumbResolvedUrls.get(makeThumbCacheKey(fileId, encrypted, modifiedTime));
-  if (exact) return exact;
+  const exactKey = makeThumbCacheKey(fileId, encrypted, modifiedTime);
+  const exact = thumbResolvedUrls.get(exactKey);
+  if (exact) {
+    // Refresh LRU position
+    const p = thumbCache.get(exactKey);
+    if (p) {
+      thumbCache.delete(exactKey);
+      thumbCache.set(exactKey, p);
+    }
+    return exact;
+  }
   if (!modifiedTime) {
     return thumbResolvedUrls.get(makeThumbCacheKey(fileId, encrypted, "")) ?? null;
   }
@@ -294,22 +404,26 @@ export function getSyncCachedThumbnailUrl(
 }
 
 export function clearThumbnailCache(clearDisk = false): void {
+  thumbCacheGeneration += 1;
   for (const promise of thumbCache.values()) {
     promise.then((url) => URL.revokeObjectURL(url)).catch(() => undefined);
   }
   thumbCache.clear();
   thumbResolvedUrls.clear();
+  spriteGridCache.clear();
   if (clearDisk) {
     clearAllThumbDbCache().catch(() => undefined);
   }
 }
 
 // Dedicated high-speed LRU + IndexedDB cache for decrypted manga pages (zero-latency page turns & auto-slide!)
-const MAX_MANGA_PAGE_CACHE = 600;
+const MAX_MANGA_PAGE_CACHE = isMobileOrTouchDevice() ? 220 : 500;
 const mangaPageCache = new Map<string, Promise<string>>();
 const mangaDecodedSet = new Set<string>();
+let mangaCacheGeneration = 0;
 
 export function clearMangaPageCache(): void {
+  mangaCacheGeneration += 1;
   for (const promise of mangaPageCache.values()) {
     promise.then((url) => URL.revokeObjectURL(url)).catch(() => undefined);
   }
@@ -369,7 +483,9 @@ export function driveFetchMangaPageUrl(
     return existing;
   }
 
-  const promise = (async () => {
+  const gen = mangaCacheGeneration;
+  let promise: Promise<string> | null = null;
+  const pending = (async () => {
     // L2: Check persistent IndexedDB cache first (0ms network!)
     let bytes = await getCachedThumbBytes(fileId);
 
@@ -384,24 +500,23 @@ export function driveFetchMangaPageUrl(
       putCachedThumbBytes(fileId, bytes, "").catch(() => undefined);
     }
 
-    let plainBuf: ArrayBuffer;
+    let plainBytes: Uint8Array;
     if (encrypted) {
       if (!masterKey) {
         throw new Error("暗号化ページの復号鍵がありません");
       }
-      const plain = await decryptAesGcmBytes(bytes, masterKey);
-      plainBuf = plain.buffer.slice(
-        plain.byteOffset,
-        plain.byteOffset + plain.byteLength
-      ) as ArrayBuffer;
+      plainBytes = await decryptAesGcmBytes(bytes, masterKey);
     } else {
-      plainBuf = bytes.buffer.slice(
-        bytes.byteOffset,
-        bytes.byteOffset + bytes.byteLength
-      ) as ArrayBuffer;
+      plainBytes = bytes;
     }
 
-    const blobUrl = URL.createObjectURL(new Blob([plainBuf], { type: mimeType || "image/jpeg" }));
+    const blobUrl = URL.createObjectURL(
+      new Blob([plainBytes as Uint8Array<ArrayBuffer>], { type: mimeType || "image/jpeg" })
+    );
+    if (gen !== mangaCacheGeneration || mangaPageCache.get(key) !== promise) {
+      URL.revokeObjectURL(blobUrl);
+      throw new Error("Cache cleared");
+    }
     mangaDecodedSet.add(key);
 
     // Pre-decode image offscreen so flipping to this page renders in 0ms with zero jank
@@ -415,12 +530,15 @@ export function driveFetchMangaPageUrl(
 
     return blobUrl;
   })().catch((err) => {
-    mangaPageCache.delete(key);
-    mangaDecodedSet.delete(key);
+    if (mangaPageCache.get(key) === promise) {
+      mangaPageCache.delete(key);
+      mangaDecodedSet.delete(key);
+    }
     throw err;
   });
 
-  mangaPageCache.set(key, promise);
+  promise = pending;
+  mangaPageCache.set(key, pending);
   while (mangaPageCache.size > MAX_MANGA_PAGE_CACHE) {
     const oldestKey = mangaPageCache.keys().next().value;
     if (!oldestKey) break;
@@ -429,7 +547,7 @@ export function driveFetchMangaPageUrl(
     mangaDecodedSet.delete(oldestKey);
     oldest?.then((u) => URL.revokeObjectURL(u)).catch(() => undefined);
   }
-  return promise;
+  return pending;
 }
 
 export function driveFetchCachedThumbnailUrl(
@@ -443,10 +561,14 @@ export function driveFetchCachedThumbnailUrl(
   const key = makeThumbCacheKey(fileId, encrypted, modifiedTime);
   const existing = thumbCache.get(key);
   if (existing) {
+    thumbCache.delete(key);
+    thumbCache.set(key, existing);
     return existing;
   }
 
-  const promise = (async () => {
+  const gen = thumbCacheGeneration;
+  let promise: Promise<string> | null = null;
+  const pending = (async () => {
     // L2: Fast local IndexedDB encrypted-bytes cache (zero network!)
     let bytes = await getCachedThumbBytes(fileId, modifiedTime);
 
@@ -461,24 +583,23 @@ export function driveFetchCachedThumbnailUrl(
       putCachedThumbBytes(fileId, bytes, modifiedTime ?? "").catch(() => undefined);
     }
 
-    let buffer: ArrayBuffer;
+    let plainBytes: Uint8Array;
     if (encrypted) {
       if (!masterKey) {
         throw new Error("暗号化サムネイルの復号鍵がありません");
       }
-      const plain = await decryptAesGcmBytes(bytes, masterKey);
-      buffer = plain.buffer.slice(
-        plain.byteOffset,
-        plain.byteOffset + plain.byteLength
-      ) as ArrayBuffer;
+      plainBytes = await decryptAesGcmBytes(bytes, masterKey);
     } else {
-      buffer = bytes.buffer.slice(
-        bytes.byteOffset,
-        bytes.byteOffset + bytes.byteLength
-      ) as ArrayBuffer;
+      plainBytes = bytes;
     }
 
-    const blobUrl = URL.createObjectURL(new Blob([buffer], { type: "image/jpeg" }));
+    const blobUrl = URL.createObjectURL(
+      new Blob([plainBytes as Uint8Array<ArrayBuffer>], { type: "image/jpeg" })
+    );
+    if (gen !== thumbCacheGeneration || thumbCache.get(key) !== promise) {
+      URL.revokeObjectURL(blobUrl);
+      throw new Error("Cache cleared");
+    }
     thumbResolvedUrls.set(key, blobUrl);
 
     // Pre-decode image offscreen so swiping to it paints in 0ms with zero pop-in
@@ -492,13 +613,17 @@ export function driveFetchCachedThumbnailUrl(
 
     return blobUrl;
   })().catch((err) => {
-    thumbCache.delete(key);
-    thumbResolvedUrls.delete(key);
+    if (thumbCache.get(key) === promise) {
+      thumbCache.delete(key);
+      thumbResolvedUrls.delete(key);
+    }
     throw err;
   });
 
-  thumbCache.set(key, promise);
-  return promise;
+  promise = pending;
+  thumbCache.set(key, pending);
+  evictThumbCacheIfNeeded();
+  return pending;
 }
 
 export async function updateThumbnailInDrive(
@@ -597,11 +722,9 @@ export async function driveFetchBlobUrl(
     }
     const encBytes = new Uint8Array(await response.arrayBuffer());
     const plainBytes = await decryptAesGcmBytes(encBytes, masterKey);
-    const plainBuf = plainBytes.buffer.slice(
-      plainBytes.byteOffset,
-      plainBytes.byteOffset + plainBytes.byteLength
-    ) as ArrayBuffer;
-    return URL.createObjectURL(new Blob([plainBuf], { type: mimeType || "video/mp4" }));
+    return URL.createObjectURL(
+      new Blob([plainBytes as Uint8Array<ArrayBuffer>], { type: mimeType || "video/mp4" })
+    );
   }
 
   const blob = await response.blob();
@@ -644,56 +767,47 @@ export async function findOrCreateRootVaultFolder(
   const folderQuery = encodeURIComponent(
     "mimeType = 'application/vnd.google-apps.folder' and trashed = false and (name = 'VaultStream-Vault' or name = 'VaultStream')"
   );
-  const folderRes = await fetch(
+  const folderJson = await driveFetchJson<{
+    files?: Array<{ id: string; name: string; parents?: string[] }>;
+  }>(
     `${DRIVE_API_BASE}/files?q=${folderQuery}&orderBy=modifiedTime+desc&pageSize=10&fields=files(id,name,parents)`,
-    { headers: { Authorization: `Bearer ${accessToken}` } }
+    accessToken
   );
-  if (folderRes.status === 401) throw new Error("AUTH_EXPIRED");
-  if (folderRes.ok) {
-    const folderJson = (await folderRes.json()) as {
-      files?: Array<{ id: string; name: string; parents?: string[] }>;
-    };
-    const found = folderJson.files ?? [];
-    if (found.length > 0) {
-      const preferred =
-        found.find((f) => f.name === preferredName) ?? found[0];
-      return { id: preferred.id, name: preferred.name, created: false };
-    }
+  const found = folderJson.files ?? [];
+  if (found.length > 0) {
+    const preferred =
+      found.find((f) => f.name === preferredName) ?? found[0];
+    return { id: preferred.id, name: preferred.name, created: false };
   }
 
   const markerQuery = encodeURIComponent(
     "(name = 'vault.json' or name = 'library_index.enc') and trashed = false"
   );
-  const markerRes = await fetch(
+  const markerJson = await driveFetchJson<{
+    files?: Array<{ id: string; parents?: string[] }>;
+  }>(
     `${DRIVE_API_BASE}/files?q=${markerQuery}&orderBy=modifiedTime+desc&pageSize=10&fields=files(id,parents)`,
-    { headers: { Authorization: `Bearer ${accessToken}` } }
+    accessToken
   );
-  if (markerRes.status === 401) throw new Error("AUTH_EXPIRED");
-  if (markerRes.ok) {
-    const markerJson = (await markerRes.json()) as {
-      files?: Array<{ id: string; parents?: string[] }>;
-    };
-    for (const file of markerJson.files ?? []) {
-      const parentId = file.parents?.[0];
-      if (!parentId) continue;
-      const metaRes = await fetch(
-        `${DRIVE_API_BASE}/files/${encodeURIComponent(parentId)}?fields=id,name,trashed`,
-        { headers: { Authorization: `Bearer ${accessToken}` } }
-      );
-      if (metaRes.status === 401) throw new Error("AUTH_EXPIRED");
-      if (metaRes.ok) {
-        const meta = (await metaRes.json()) as {
-          id: string;
-          name?: string;
-          trashed?: boolean;
+  for (const file of markerJson.files ?? []) {
+    const parentId = file.parents?.[0];
+    if (!parentId) continue;
+    const metaRes = await fetchWithRetry(
+      `${DRIVE_API_BASE}/files/${encodeURIComponent(parentId)}?fields=id,name,trashed`,
+      { headers: { Authorization: `Bearer ${accessToken}` } }
+    );
+    if (metaRes.ok) {
+      const meta = (await metaRes.json()) as {
+        id: string;
+        name?: string;
+        trashed?: boolean;
+      };
+      if (!meta.trashed) {
+        return {
+          id: meta.id,
+          name: meta.name || preferredName,
+          created: false,
         };
-        if (!meta.trashed) {
-          return {
-            id: meta.id,
-            name: meta.name || preferredName,
-            created: false,
-          };
-        }
       }
     }
   }
@@ -724,15 +838,29 @@ export async function findOrCreateRootVaultFolder(
 export async function saveVaultConfigToDrive(
   rootFolderId: string,
   config: VaultConfig,
-  accessToken: string
+  accessToken: string,
+  existingConfigFileId?: string | null
 ): Promise<string> {
+  let targetFileId = existingConfigFileId ?? null;
+  if (!targetFileId) {
+    try {
+      const query = `'${rootFolderId.replace(/'/g, "\\'")}' in parents and name = 'vault.json' and trashed = false`;
+      const data = await driveFetchJson<{ files?: Array<{ id: string }> }>(
+        `${DRIVE_API_BASE}/files?q=${encodeURIComponent(query)}&pageSize=1&fields=files(id)`,
+        accessToken
+      );
+      targetFileId = data.files?.[0]?.id ?? null;
+    } catch (err) {
+      if (err instanceof Error && err.message === "AUTH_EXPIRED") throw err;
+    }
+  }
   const jsonBytes = new TextEncoder().encode(JSON.stringify(config, null, 2));
   return uploadOrUpdateBinaryFile(
     rootFolderId,
     "vault.json",
     jsonBytes,
     accessToken,
-    null
+    targetFileId
   );
 }
 
@@ -769,10 +897,14 @@ export async function uploadFileResumableToDrive(
     throw new Error("アップロード先 URL の取得に失敗しました");
   }
 
-  const buffer = payloadBytes.buffer.slice(
-    payloadBytes.byteOffset,
-    payloadBytes.byteOffset + payloadBytes.byteLength
-  ) as ArrayBuffer;
+  const blobPart =
+    payloadBytes.byteOffset === 0 &&
+    payloadBytes.byteLength === payloadBytes.buffer.byteLength
+      ? (payloadBytes.buffer as ArrayBuffer)
+      : (payloadBytes.buffer.slice(
+          payloadBytes.byteOffset,
+          payloadBytes.byteOffset + payloadBytes.byteLength
+        ) as ArrayBuffer);
 
   return new Promise<string>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
@@ -808,8 +940,103 @@ export async function uploadFileResumableToDrive(
     };
 
     xhr.onerror = () => reject(new Error("ネットワークエラーによりアップロードが中断されました"));
-    xhr.send(new Blob([buffer], { type: mimeType }));
+    xhr.onabort = () => reject(new Error("アップロードが中断されました"));
+    xhr.ontimeout = () => reject(new Error("アップロードがタイムアウトしました"));
+    xhr.send(new Blob([blobPart], { type: mimeType }));
   });
+}
+
+const MULTIPART_MAX_BYTES = 5 * 1024 * 1024;
+
+/**
+ * Fast single-round-trip multipart upload for files <= 5MB (with automatic
+ * retry on 429/5xx), falling back to resumable upload for larger payloads.
+ */
+export async function uploadFileFastToDrive(
+  parentId: string,
+  fileName: string,
+  payloadBytes: Uint8Array,
+  mimeType: string,
+  accessToken: string,
+  maxAttempts = 4
+): Promise<string> {
+  if (payloadBytes.byteLength > MULTIPART_MAX_BYTES) {
+    return uploadFileResumableToDrive(
+      parentId,
+      fileName,
+      payloadBytes,
+      mimeType,
+      accessToken
+    );
+  }
+
+  const blobPart =
+    payloadBytes.byteOffset === 0 &&
+    payloadBytes.byteLength === payloadBytes.buffer.byteLength
+      ? (payloadBytes.buffer as ArrayBuffer)
+      : (payloadBytes.buffer.slice(
+          payloadBytes.byteOffset,
+          payloadBytes.byteOffset + payloadBytes.byteLength
+        ) as ArrayBuffer);
+
+  const enc = new TextEncoder();
+  const metadataPart = JSON.stringify({
+    name: fileName,
+    parents: [parentId],
+    mimeType,
+  });
+
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      const boundary = `vs_${Date.now()}_${Math.random().toString(16).slice(2, 10)}`;
+      const preamble = enc.encode(
+        `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadataPart}\r\n--${boundary}\r\nContent-Type: ${mimeType}\r\n\r\n`
+      );
+      const epilogue = enc.encode(`\r\n--${boundary}--`);
+      const bodyBlob = new Blob([preamble, blobPart, epilogue]);
+
+      const response = await fetch(
+        `${DRIVE_UPLOAD_BASE}/files?uploadType=multipart&fields=id`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            "Content-Type": `multipart/related; boundary=${boundary}`,
+          },
+          body: bodyBlob,
+        }
+      );
+
+      if (response.status === 401) throw new Error("AUTH_EXPIRED");
+      if (response.ok) {
+        const parsed = (await response.json()) as { id?: string };
+        if (parsed.id) return parsed.id;
+        throw new Error("アップロード結果の解析に失敗しました");
+      }
+
+      const retryable = response.status === 429 || response.status === 403 || response.status >= 500;
+      if (!retryable || attempt === maxAttempts) {
+        const fatal = new Error(`アップロードに失敗しました (${response.status})`);
+        (fatal as Error & { nonRetryable?: boolean }).nonRetryable = !retryable;
+        throw fatal;
+      }
+      lastError = new Error(`HTTP ${response.status}`);
+    } catch (err) {
+      if (err instanceof Error && (err.message === "AUTH_EXPIRED" || (err as Error & { nonRetryable?: boolean }).nonRetryable)) {
+        throw err;
+      }
+      lastError = err;
+      if (attempt === maxAttempts) throw err;
+    }
+
+    const waitMs = 450 * Math.pow(2, attempt - 1) + Math.floor(Math.random() * 250);
+    await new Promise((resolve) => setTimeout(resolve, waitMs));
+  }
+
+  throw lastError instanceof Error
+    ? lastError
+    : new Error("アップロードに失敗しました");
 }
 
 async function listFolderChildren(
@@ -1057,7 +1284,10 @@ async function readLibraryIndex(
       : new TextDecoder("utf-8").decode(rawBytes);
     const parsed = JSON.parse(jsonText) as EncryptedLibraryIndex;
     return Array.isArray(parsed.items) ? parsed.items : null;
-  } catch {
+  } catch (err) {
+    if (err instanceof Error && err.message === "AUTH_EXPIRED") {
+      throw err;
+    }
     return null;
   }
 }
@@ -1200,6 +1430,7 @@ export async function fetchVaultVideosFast(
   // Step 2: Only fetch folders that are NOT yet in the encrypted index!
   const missingFolders = folders.filter((f) => !indexedByFolderId.has(f.id));
   const fetchedNewItems: VaultVideoItem[] = [];
+  let scanFailures = 0;
 
   const CONCURRENCY = 10;
   for (let i = 0; i < missingFolders.length; i += CONCURRENCY) {
@@ -1325,6 +1556,7 @@ export async function fetchVaultVideosFast(
           if (error instanceof Error && error.message === "AUTH_EXPIRED") {
             throw error;
           }
+          scanFailures += 1;
           return null;
         }
       })
@@ -1347,7 +1579,7 @@ export async function fetchVaultVideosFast(
     missingFolders.length > 0 ||
     keptIndexedItems.length !== indexedByFolderId.size;
 
-  if (indexChanged && allPackagedItems.length > 0) {
+  if (indexChanged && allPackagedItems.length > 0 && scanFailures === 0) {
     writeLibraryIndex(
       rootFolderId,
       allPackagedItems,
@@ -1405,7 +1637,12 @@ export function getSegmentUrlForTime(
 }
 
 // In-memory decrypted playlist text cache for instant replay / next-video prefetch
+const MAX_PLAYLIST_CACHE = 120;
 const playlistTextCache = new Map<string, Promise<string>>();
+
+export function clearPlaylistCache(): void {
+  playlistTextCache.clear();
+}
 
 export function getOpeningSegmentUrls(
   manifest: VaultManifest | undefined,
@@ -1584,8 +1821,13 @@ export async function fetchDecryptedPlaylistText(
   accessToken: string,
   masterKey: CryptoKey | null
 ): Promise<string> {
+  if (encrypted && !masterKey) {
+    throw new Error("Vault のロックを解除してください");
+  }
   const existing = playlistTextCache.get(playlistFileId);
   if (existing) {
+    playlistTextCache.delete(playlistFileId);
+    playlistTextCache.set(playlistFileId, existing);
     return existing;
   }
   const promise = (async () => {
@@ -1601,10 +1843,17 @@ export async function fetchDecryptedPlaylistText(
     }
     return new TextDecoder("utf-8").decode(rawBytes);
   })().catch((err) => {
-    playlistTextCache.delete(playlistFileId);
+    if (playlistTextCache.get(playlistFileId) === promise) {
+      playlistTextCache.delete(playlistFileId);
+    }
     throw err;
   });
   playlistTextCache.set(playlistFileId, promise);
+  while (playlistTextCache.size > MAX_PLAYLIST_CACHE) {
+    const oldestKey = playlistTextCache.keys().next().value;
+    if (!oldestKey) break;
+    playlistTextCache.delete(oldestKey);
+  }
   return promise;
 }
 
@@ -1687,96 +1936,103 @@ export async function buildRewrittenHlsPlaylist(
   const objectUrlsToRevoke: string[] = [];
   const encrypted = Boolean(manifest.encrypted);
 
-  // Multi-bitrate ABR mode (e.g., 360p fast-start + original 1080p/720p)
-  if (manifest.variants && manifest.variants.length > 0) {
-    const origHeight = manifest.height || 1080;
-    const origWidth = manifest.width || 1920;
-    const origBandwidth =
-      manifest.sizeBytes && manifest.duration > 0
-        ? Math.max(1_500_000, Math.round((manifest.sizeBytes * 8) / manifest.duration))
-        : 4_500_000;
+  try {
+    // Multi-bitrate ABR mode (e.g., 360p fast-start + original 1080p/720p)
+    if (manifest.variants && manifest.variants.length > 0) {
+      const origHeight = manifest.height || 1080;
+      const origWidth = manifest.width || 1920;
+      const origBandwidth =
+        manifest.sizeBytes && manifest.duration > 0
+          ? Math.max(1_500_000, Math.round((manifest.sizeBytes * 8) / manifest.duration))
+          : 4_500_000;
 
-    const allRenditions = [
-      ...manifest.variants.map((v) => ({
-        label: v.label,
-        width: v.width,
-        height: v.height,
-        bandwidth: v.bandwidth,
-        playlistFileId: v.playlistFileId,
-        hlsKeyBase64: v.hlsKeyBase64,
-        segments: v.segments,
-      })),
-      {
-        label: `${origHeight}p (高画質)`,
-        width: origWidth,
-        height: origHeight,
-        bandwidth: origBandwidth,
-        playlistFileId: mainPlaylistFileId,
-        hlsKeyBase64: manifest.hlsKeyBase64,
-        segments: mainSegments,
-      },
-    ].sort((a, b) => a.bandwidth - b.bandwidth);
+      const allRenditions = [
+        ...manifest.variants.map((v) => ({
+          label: v.label,
+          width: v.width,
+          height: v.height,
+          bandwidth: v.bandwidth,
+          playlistFileId: v.playlistFileId,
+          hlsKeyBase64: v.hlsKeyBase64,
+          segments: v.segments,
+        })),
+        {
+          label: `${origHeight}p (高画質)`,
+          width: origWidth,
+          height: origHeight,
+          bandwidth: origBandwidth,
+          playlistFileId: mainPlaylistFileId,
+          hlsKeyBase64: manifest.hlsKeyBase64,
+          segments: mainSegments,
+        },
+      ].sort((a, b) => a.bandwidth - b.bandwidth);
 
-    const texts = await Promise.all(
-      allRenditions.map((r) =>
-        fetchDecryptedPlaylistText(r.playlistFileId, encrypted, accessToken, masterKey)
-      )
-    );
-
-    const masterLines: string[] = ["#EXTM3U", "#EXT-X-VERSION:3"];
-    const renditionTimelines: SegmentTimelineEntry[][] = [];
-
-    allRenditions.forEach((rendition, idx) => {
-      const { mediaPlaylistUrl, timeline } = rewriteSingleMediaPlaylist(
-        texts[idx],
-        rendition.segments,
-        rendition.hlsKeyBase64,
-        objectUrlsToRevoke
+      const texts = await Promise.all(
+        allRenditions.map((r) =>
+          fetchDecryptedPlaylistText(r.playlistFileId, encrypted, accessToken, masterKey)
+        )
       );
-      renditionTimelines.push(timeline);
-      masterLines.push(
-        `#EXT-X-STREAM-INF:BANDWIDTH=${rendition.bandwidth},RESOLUTION=${rendition.width}x${rendition.height}`
-      );
-      masterLines.push(mediaPlaylistUrl);
-    });
 
-    const masterUrl = URL.createObjectURL(
-      new Blob([masterLines.join("\n")], {
-        type: "application/vnd.apple.mpegurl",
-      })
+      const masterLines: string[] = ["#EXTM3U", "#EXT-X-VERSION:3"];
+      const renditionTimelines: SegmentTimelineEntry[][] = [];
+
+      allRenditions.forEach((rendition, idx) => {
+        const { mediaPlaylistUrl, timeline } = rewriteSingleMediaPlaylist(
+          texts[idx],
+          rendition.segments,
+          rendition.hlsKeyBase64,
+          objectUrlsToRevoke
+        );
+        renditionTimelines.push(timeline);
+        masterLines.push(
+          `#EXT-X-STREAM-INF:BANDWIDTH=${rendition.bandwidth},RESOLUTION=${rendition.width}x${rendition.height}`
+        );
+        masterLines.push(mediaPlaylistUrl);
+      });
+
+      const masterUrl = URL.createObjectURL(
+        new Blob([masterLines.join("\n")], {
+          type: "application/vnd.apple.mpegurl",
+        })
+      );
+      objectUrlsToRevoke.push(masterUrl);
+
+      return {
+        playlistUrl: masterUrl,
+        objectUrlsToRevoke,
+        timeline: renditionTimelines[renditionTimelines.length - 1] ?? [],
+        renditionTimelines,
+        qualityLabels: allRenditions.map((r) => r.label),
+      };
+    }
+
+    // Single-rendition mode
+    const playlistText = await fetchDecryptedPlaylistText(
+      mainPlaylistFileId,
+      encrypted,
+      accessToken,
+      masterKey
     );
-    objectUrlsToRevoke.push(masterUrl);
+    const { mediaPlaylistUrl, timeline } = rewriteSingleMediaPlaylist(
+      playlistText,
+      mainSegments,
+      manifest.hlsKeyBase64,
+      objectUrlsToRevoke
+    );
 
     return {
-      playlistUrl: masterUrl,
+      playlistUrl: mediaPlaylistUrl,
       objectUrlsToRevoke,
-      timeline: renditionTimelines[renditionTimelines.length - 1] ?? [],
-      renditionTimelines,
-      qualityLabels: allRenditions.map((r) => r.label),
+      timeline,
+      renditionTimelines: [timeline],
+      qualityLabels: [manifest.height ? `${manifest.height}p` : "オリジナル"],
     };
+  } catch (err) {
+    for (const u of objectUrlsToRevoke) {
+      URL.revokeObjectURL(u);
+    }
+    throw err;
   }
-
-  // Single-rendition mode
-  const playlistText = await fetchDecryptedPlaylistText(
-    mainPlaylistFileId,
-    encrypted,
-    accessToken,
-    masterKey
-  );
-  const { mediaPlaylistUrl, timeline } = rewriteSingleMediaPlaylist(
-    playlistText,
-    mainSegments,
-    manifest.hlsKeyBase64,
-    objectUrlsToRevoke
-  );
-
-  return {
-    playlistUrl: mediaPlaylistUrl,
-    objectUrlsToRevoke,
-    timeline,
-    renditionTimelines: [timeline],
-    qualityLabels: [manifest.height ? `${manifest.height}p` : "オリジナル"],
-  };
 }
 
 export function formatDuration(seconds: number): string {

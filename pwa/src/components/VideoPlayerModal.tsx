@@ -65,6 +65,7 @@ import {
   hasSegmentCache,
   prefetchSegmentUrl,
 } from "@/lib/segmentCache";
+import { acquireBodyScrollLock } from "@/lib/bodyScrollLock";
 import { getAllCachedKeys } from "@/lib/thumbDb";
 import { saveVideoProgress } from "@/lib/storage";
 import type {
@@ -271,12 +272,17 @@ export default function VideoPlayerModal({
   onAuthExpired,
 }: VideoPlayerModalProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const accessTokenRef = useRef(accessToken);
+  accessTokenRef.current = accessToken;
+  const videoItemRef = useRef(video);
+  videoItemRef.current = video;
   const initialProgressRef = useRef<PlaybackProgress | undefined>(initialProgress);
   const initialStartTimeSecRef = useRef<number | null>(initialStartTimeSec);
   const onAuthExpiredRef = useRef(onAuthExpired);
   const onProgressUpdatedRef = useRef(onProgressUpdated);
   const lastProgressSavedAtRef = useRef<number>(0);
   const countedPlayRef = useRef<string | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -420,11 +426,22 @@ export default function VideoPlayerModal({
   const hasNext = queue.length > 1 && queueIndex >= 0 && queueIndex < queue.length - 1;
   const queueIdSet = useMemo(() => new Set(queue.map((v) => v.id)), [queue]);
 
+  const playbackRateRef = useRef(playbackRate);
+  playbackRateRef.current = playbackRate;
+
   const showToast = useCallback((msg: string, ms = 2600) => {
     setNotice(msg);
-    setTimeout(() => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => {
       setNotice((cur) => (cur === msg ? null : cur));
+      toastTimerRef.current = null;
     }, ms);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
   }, []);
 
   useEffect(() => {
@@ -504,6 +521,16 @@ export default function VideoPlayerModal({
         ? saved.currentTime
         : 0;
 
+    const currentVideo = videoItemRef.current;
+    const isConstrainedDevice =
+      typeof navigator !== "undefined" &&
+      (/iPad|iPhone|iPod|Android|Mobile/i.test(navigator.userAgent || "") ||
+        (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1));
+
+    let networkRetryCount = 0;
+    let mediaRecoverCount = 0;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+
     async function setupPlayback() {
       setLoading(true);
       setError(null);
@@ -511,13 +538,14 @@ export default function VideoPlayerModal({
       setCurrentLevel(0);
 
       try {
-        if (video.kind === "hls" && video.manifest) {
+        if (currentVideo.kind === "hls" && currentVideo.manifest) {
+          const tokenNow = accessTokenRef.current;
           // Parallel race: pre-fetch opening/resume video segment & sprites BEFORE awaiting playlist decrypt!
-          prewarmVideoForInstantPlay(video, accessToken, masterKey, resumePosition, "high");
+          prewarmVideoForInstantPlay(currentVideo, tokenNow, masterKey, resumePosition, "high");
 
           const built = await buildRewrittenHlsPlaylist(
-            video.manifest,
-            accessToken,
+            currentVideo.manifest,
+            tokenNow,
             masterKey
           );
           if (!active) {
@@ -531,8 +559,8 @@ export default function VideoPlayerModal({
           setQualityLabels(built.qualityLabels);
 
           const hdSegUrl = getCacheSegmentUrls(
-            video.manifest,
-            video.duration,
+            currentVideo.manifest,
+            currentVideo.duration,
             resumePosition,
             0,
             1
@@ -551,14 +579,14 @@ export default function VideoPlayerModal({
                 : 0,
               startPosition: resumePosition > 0 ? resumePosition : -1,
               startFragPrefetch: true,
-              maxBufferLength: 180,
-              maxMaxBufferLength: 600,
-              backBufferLength: 120,
+              maxBufferLength: isConstrainedDevice ? 45 : 120,
+              maxMaxBufferLength: isConstrainedDevice ? 90 : 300,
+              backBufferLength: isConstrainedDevice ? 30 : 90,
               abrEwmaDefaultEstimate: 5_000_000,
-              fLoader: createCachedDriveFragmentLoader(accessToken),
+              fLoader: createCachedDriveFragmentLoader(tokenNow, Hls),
               xhrSetup: (xhr, url) => {
                 if (url.startsWith("https://www.googleapis.com/")) {
-                  xhr.setRequestHeader("Authorization", `Bearer ${accessToken}`);
+                  xhr.setRequestHeader("Authorization", `Bearer ${accessTokenRef.current}`);
                 }
               },
             });
@@ -570,18 +598,20 @@ export default function VideoPlayerModal({
 
             hls.on(Hls.Events.MANIFEST_PARSED, () => {
               if (!active || !videoEl) return;
-              videoEl.playbackRate = playbackRate;
+              networkRetryCount = 0;
+              mediaRecoverCount = 0;
+              videoEl.playbackRate = playbackRateRef.current;
               setLoading(false);
               checkNativePipSupport();
-              if (countedPlayRef.current !== video.id) {
-                countedPlayRef.current = video.id;
+              if (countedPlayRef.current !== currentVideo.id) {
+                countedPlayRef.current = currentVideo.id;
                 const updated = saveVideoProgress(
-                  video.id,
+                  currentVideo.id,
                   resumePosition,
-                  video.duration,
+                  currentVideo.duration,
                   true
                 );
-                onProgressUpdatedRef.current(video.id, updated);
+                onProgressUpdatedRef.current(currentVideo.id, updated);
               }
               videoEl.play().catch(() => undefined);
             });
@@ -593,9 +623,15 @@ export default function VideoPlayerModal({
                 return;
               }
               if (data.fatal) {
-                if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-                  hls?.startLoad();
-                } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+                if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRetryCount < 3) {
+                  networkRetryCount += 1;
+                  const delayMs = 800 * networkRetryCount;
+                  if (retryTimer) clearTimeout(retryTimer);
+                  retryTimer = setTimeout(() => {
+                    if (active) hls?.startLoad();
+                  }, delayMs);
+                } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoverCount < 2) {
+                  mediaRecoverCount += 1;
                   hls?.recoverMediaError();
                 } else {
                   setError(`再生エラーが発生しました (${data.details})`);
@@ -612,13 +648,13 @@ export default function VideoPlayerModal({
             );
             setLoading(false);
           }
-        } else if (video.directFileId && videoEl) {
+        } else if (currentVideo.directFileId && videoEl) {
           const blobUrl = await driveFetchBlobUrl(
-            video.directFileId,
-            accessToken,
-            Boolean(video.encrypted),
+            currentVideo.directFileId,
+            accessTokenRef.current,
+            Boolean(currentVideo.encrypted),
             masterKey,
-            video.mimeType || "video/mp4"
+            currentVideo.mimeType || "video/mp4"
           );
           if (!active) {
             URL.revokeObjectURL(blobUrl);
@@ -633,18 +669,18 @@ export default function VideoPlayerModal({
             if (resumePosition > 0) {
               videoEl.currentTime = resumePosition;
             }
-            videoEl.playbackRate = playbackRate;
+            videoEl.playbackRate = playbackRateRef.current;
             setLoading(false);
             checkNativePipSupport();
-            if (countedPlayRef.current !== video.id) {
-              countedPlayRef.current = video.id;
+            if (countedPlayRef.current !== currentVideo.id) {
+              countedPlayRef.current = currentVideo.id;
               const updated = saveVideoProgress(
-                video.id,
+                currentVideo.id,
                 resumePosition,
-                videoEl.duration || video.duration,
+                videoEl.duration || currentVideo.duration,
                 true
               );
-              onProgressUpdatedRef.current(video.id, updated);
+              onProgressUpdatedRef.current(currentVideo.id, updated);
             }
             videoEl.play().catch(() => undefined);
           };
@@ -669,15 +705,27 @@ export default function VideoPlayerModal({
 
     return () => {
       active = false;
+      if (retryTimer) clearTimeout(retryTimer);
       hlsRef.current = null;
       if (hls) {
         hls.destroy();
       }
+      videoEl.onloadedmetadata = null;
+      videoEl.removeAttribute("src");
+      videoEl.load();
       for (const u of urlsToRevoke) {
         URL.revokeObjectURL(u);
       }
     };
-  }, [video, accessToken, masterKey, checkNativePipSupport]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [
+    video.id,
+    video.kind,
+    video.directFileId,
+    video.manifest?.playlistFileId,
+    video.encrypted,
+    masterKey,
+    checkNativePipSupport,
+  ]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Load cached poster immediately & encrypted storyboard sprite sheet
   useEffect(() => {
@@ -875,7 +923,17 @@ export default function VideoPlayerModal({
       clearTimeout(previewSeekTimerRef.current);
       previewSeekTimerRef.current = null;
     }
-    if (hoverSeekRatio === null || durationSec <= 0 || isMiniMode) {
+    if (isMiniMode) {
+      pendingPreviewSecRef.current = null;
+      if (previewHlsRef.current) {
+        previewHlsRef.current.destroy();
+        previewHlsRef.current = null;
+      }
+      previewAttachedUrlRef.current = null;
+      setPreviewSyncedSec(null);
+      return;
+    }
+    if (hoverSeekRatio === null || durationSec <= 0) {
       pendingPreviewSecRef.current = null;
       if (previewHlsRef.current) {
         previewHlsRef.current.stopLoad();
@@ -986,7 +1044,7 @@ export default function VideoPlayerModal({
             maxBufferLength: 18,
             maxMaxBufferLength: 32,
             backBufferLength: 30,
-            fLoader: createCachedDriveFragmentLoader(accessToken),
+            fLoader: createCachedDriveFragmentLoader(accessToken, Hls),
             xhrSetup: (xhr, url) => {
               if (url.startsWith("https://www.googleapis.com/")) {
                 xhr.setRequestHeader("Authorization", `Bearer ${accessToken}`);
@@ -1024,8 +1082,18 @@ export default function VideoPlayerModal({
               }
             }
           });
+          let previewErrCount = 0;
           pHls.on(Hls.Events.ERROR, (_ev, data) => {
             if (!data.fatal) return;
+            previewErrCount += 1;
+            if (previewErrCount > 2) {
+              pHls.destroy();
+              if (previewHlsRef.current === pHls) {
+                previewHlsRef.current = null;
+                previewAttachedUrlRef.current = null;
+              }
+              return;
+            }
             if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
               const s = pendingPreviewSecRef.current;
               if (s !== null) pHls.startLoad(s);
@@ -1339,6 +1407,14 @@ export default function VideoPlayerModal({
     } catch {
       // Ignore
     }
+    return () => {
+      try {
+        navigator.mediaSession.setActionHandler("previoustrack", null);
+        navigator.mediaSession.setActionHandler("nexttrack", null);
+      } catch {
+        // Ignore
+      }
+    };
   }, [video.title, hasPrev, hasNext, queueIndex, onSelectQueueIndex]);
 
   const handleToggleNativePip = async () => {
@@ -1529,14 +1605,10 @@ export default function VideoPlayerModal({
     setIsMiniMode(true);
   }, []);
 
-  // Lock background Home page scroll while full Watch view is open (native iPad YouTube feel!)
+  // Lock background Home page scroll while full Watch view is open (ref-counted with Manga modal!)
   useEffect(() => {
-    if (isMiniMode || typeof document === "undefined") return;
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    return () => {
-      document.body.style.overflow = prevOverflow;
-    };
+    if (isMiniMode) return;
+    return acquireBodyScrollLock();
   }, [isMiniMode]);
 
   const triggerSeekRipple = useCallback((side: "left" | "right", deltaSec: number) => {
@@ -2577,7 +2649,7 @@ export default function VideoPlayerModal({
                 onSeeked={handleSeeked}
                 onTimeUpdate={handleTimeUpdate}
                 onEnded={handleEnded}
-                className="ios-no-callout h-full w-full cursor-pointer select-none object-contain"
+                className="vault-custom-player ios-no-callout h-full w-full cursor-pointer select-none object-contain"
               />
 
               {/* iOS Swipe-Down / Swipe-Up Pull Hint Pill (zero backdrop-blur over video!) */}
@@ -3205,7 +3277,7 @@ export default function VideoPlayerModal({
                           preload="auto"
                           aria-hidden="true"
                           tabIndex={-1}
-                          className={`absolute inset-0 z-10 h-full w-full bg-black object-contain transition-opacity duration-75 ${
+                          className={`vault-custom-player absolute inset-0 z-10 h-full w-full bg-black object-contain transition-opacity duration-75 ${
                             isLivePreviewSynced ? "opacity-100" : "opacity-[0.01]"
                           }`}
                         />
@@ -4172,9 +4244,9 @@ export default function VideoPlayerModal({
                 </div>
               </div>
 
-              {/* Below-Queue Independent Scroll: Series Continuation FIRST, then Related Recommendations */}
+              {/* Below-Queue Independent Scroll: Series Continuation FIRST, then Related Recommendations (desktop only; mobile uses lg:hidden strip above) */}
               {(seriesVideos.length > 0 || relatedVideos.length > 0) && (
-                <div className="space-y-5 lg:min-h-0 lg:flex-1 lg:overflow-y-auto lg:overscroll-contain lg:pr-1">
+                <div className="hidden space-y-5 lg:block lg:min-h-0 lg:flex-1 lg:overflow-y-auto lg:overscroll-contain lg:pr-1">
               {seriesVideos.length > 0 && (
                 <div className="space-y-2.5">
                   <div className="flex items-center justify-between gap-2 px-1">

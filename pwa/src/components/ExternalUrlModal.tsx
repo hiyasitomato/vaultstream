@@ -81,6 +81,14 @@ export default function ExternalUrlModal({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const playbackRateRef = useRef(playbackRate);
+  playbackRateRef.current = playbackRate;
+
+  useEffect(() => {
+    if (videoRef.current) {
+      videoRef.current.playbackRate = playbackRate;
+    }
+  }, [playbackRate]);
 
   const selectedStream = useMemo(() => {
     if (!info || info.streams.length === 0) return null;
@@ -176,19 +184,19 @@ export default function ExternalUrlModal({
         hls.loadSource(playUrl);
         hls.attachMedia(videoEl);
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
-          videoEl.playbackRate = playbackRate;
+          videoEl.playbackRate = playbackRateRef.current;
           void videoEl.play().catch(() => undefined);
         });
       } else if (videoEl.canPlayType("application/vnd.apple.mpegurl")) {
         videoEl.src = playUrl;
-        videoEl.playbackRate = playbackRate;
+        videoEl.playbackRate = playbackRateRef.current;
         void videoEl.play().catch(() => undefined);
       } else {
         triggerFallback("お使いのブラウザは HLS 直接再生に対応していません。");
       }
     } else {
       videoEl.src = playUrl;
-      videoEl.playbackRate = playbackRate;
+      videoEl.playbackRate = playbackRateRef.current;
       void videoEl.play().catch(() => undefined);
     }
 
@@ -202,7 +210,7 @@ export default function ExternalUrlModal({
       hlsRef.current?.destroy();
       hlsRef.current = null;
     };
-  }, [info, selectedStream, playerMode, playbackRate]);
+  }, [info, selectedStream, playerMode]);
 
   const handlePasteClipboard = async () => {
     try {

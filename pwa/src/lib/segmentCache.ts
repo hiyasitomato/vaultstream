@@ -1,11 +1,12 @@
-import Hls, {
-  type FragmentLoaderConstructor,
-  type FragmentLoaderContext,
-  type HlsConfig,
-  type LoaderCallbacks,
-  type LoaderConfiguration,
-  type LoaderContext,
-  type LoaderStats,
+import type Hls from "hls.js";
+import type {
+  FragmentLoaderConstructor,
+  FragmentLoaderContext,
+  HlsConfig,
+  LoaderCallbacks,
+  LoaderConfiguration,
+  LoaderContext,
+  LoaderStats,
 } from "hls.js";
 import {
   getCachedSegmentBytes,
@@ -13,8 +14,22 @@ import {
   putCachedSegmentBytes,
 } from "./thumbDb";
 
-const MAX_CACHED_SEGMENTS = 360;
-const MAX_CACHE_BYTES = 512 * 1024 * 1024; // 512 MB L1 RAM LRU cache (paired with multi-GB L2 IndexedDB SSD cache)
+function isConstrainedMemoryDevice(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent || "";
+  const isTouchApple =
+    /iPad|iPhone|iPod/i.test(ua) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  const isMobileUa = /Android|Mobile/i.test(ua);
+  const lowMem =
+    typeof (navigator as Navigator & { deviceMemory?: number }).deviceMemory === "number" &&
+    ((navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 8) <= 4;
+  return isTouchApple || isMobileUa || lowMem;
+}
+
+const CONSTRAINED_DEVICE = isConstrainedMemoryDevice();
+const MAX_CACHED_SEGMENTS = CONSTRAINED_DEVICE ? 120 : 300;
+const MAX_CACHE_BYTES = (CONSTRAINED_DEVICE ? 128 : 384) * 1024 * 1024; // RAM-safe L1 LRU (paired with multi-GB L2 IndexedDB SSD cache)
 
 interface CachedSegmentEntry {
   data: ArrayBuffer;
@@ -112,6 +127,9 @@ export function prefetchSegmentUrl(
   const promise = (async () => {
     // Check persistent iPad IndexedDB cache first (0ms network!)
     const diskHit = await getCachedSegmentBytes(url);
+    if (controller.signal.aborted) {
+      throw new DOMException("Aborted", "AbortError");
+    }
     if (diskHit) {
       putSegmentCache(url, diskHit);
       return diskHit;
@@ -128,6 +146,9 @@ export function prefetchSegmentUrl(
       throw new Error(`Prefetch HTTP ${res.status}`);
     }
     const buf = await res.arrayBuffer();
+    if (controller.signal.aborted) {
+      throw new DOMException("Aborted", "AbortError");
+    }
     putSegmentCache(url, buf);
     if (persistToDisk) {
       putCachedSegmentBytes(url, buf).catch(() => undefined);
@@ -187,20 +208,32 @@ export async function cacheSegmentToDiskOnly(
  * - Aborts unrelated low-priority prefetches so the active seek/play segment gets 100% bandwidth.
  */
 export function createCachedDriveFragmentLoader(
-  accessToken: string
+  accessToken: string,
+  HlsClass: typeof Hls
 ): FragmentLoaderConstructor {
-  const BaseLoader = Hls.DefaultConfig.loader;
+  const BaseLoader = HlsClass.DefaultConfig.loader;
 
   class CachedDriveFragmentLoader extends BaseLoader {
-    private isAborted = false;
+    private loadSeq = 0;
+    private activeRelease: (() => void) | null = null;
 
     constructor(config: HlsConfig) {
       super(config);
     }
 
     override abort(): void {
-      this.isAborted = true;
+      this.loadSeq += 1;
+      if (this.activeRelease) {
+        const rel = this.activeRelease;
+        this.activeRelease = null;
+        rel();
+      }
       super.abort();
+    }
+
+    override destroy(): void {
+      this.abort();
+      super.destroy();
     }
 
     override load(
@@ -208,7 +241,13 @@ export function createCachedDriveFragmentLoader(
       config: LoaderConfiguration,
       callbacks: LoaderCallbacks<FragmentLoaderContext>
     ): void {
-      this.isAborted = false;
+      this.loadSeq += 1;
+      const seq = this.loadSeq;
+      if (this.activeRelease) {
+        const rel = this.activeRelease;
+        this.activeRelease = null;
+        rel();
+      }
       const url = context.url;
 
       if (!url.startsWith("https://www.googleapis.com/")) {
@@ -221,7 +260,7 @@ export function createCachedDriveFragmentLoader(
       }
 
       const deliverBuffer = (buffer: ArrayBuffer) => {
-        if (this.isAborted) return;
+        if (seq !== this.loadSeq) return;
         const now = performance.now();
         const stats: LoaderStats = {
           aborted: false,
@@ -253,11 +292,12 @@ export function createCachedDriveFragmentLoader(
       const inFlight = inFlightPrefetches.get(url);
       if (inFlight) {
         inFlight.priority = "high";
+        abortLowPriorityPrefetches(url);
         inFlight.promise
           .then((buf) => deliverBuffer(buf))
           .catch(() => {
-            if (!this.isAborted) {
-              this.loadWithCacheHook(context, config, callbacks);
+            if (seq === this.loadSeq) {
+              this.loadWithCacheHook(context, config, callbacks, seq);
             }
           });
         return;
@@ -266,7 +306,7 @@ export function createCachedDriveFragmentLoader(
       // 3. Check persistent L2 iPad IndexedDB cache (~2ms, survives app restarts!) before hitting Google Drive
       getCachedSegmentBytes(url)
         .then((diskBuf) => {
-          if (this.isAborted) return;
+          if (seq !== this.loadSeq) return;
           if (diskBuf) {
             putSegmentCache(url, diskBuf);
             deliverBuffer(diskBuf);
@@ -274,12 +314,12 @@ export function createCachedDriveFragmentLoader(
           }
           // 4. Cache miss -> free bandwidth and fetch from Google Drive
           abortLowPriorityPrefetches(url);
-          this.loadWithCacheHook(context, config, callbacks);
+          this.loadWithCacheHook(context, config, callbacks, seq);
         })
         .catch(() => {
-          if (!this.isAborted) {
+          if (seq === this.loadSeq) {
             abortLowPriorityPrefetches(url);
-            this.loadWithCacheHook(context, config, callbacks);
+            this.loadWithCacheHook(context, config, callbacks, seq);
           }
         });
     }
@@ -287,16 +327,22 @@ export function createCachedDriveFragmentLoader(
     private loadWithCacheHook(
       context: FragmentLoaderContext,
       config: LoaderConfiguration,
-      callbacks: LoaderCallbacks<FragmentLoaderContext>
+      callbacks: LoaderCallbacks<FragmentLoaderContext>,
+      seq: number
     ): void {
+      if (seq !== this.loadSeq) return;
       activeMainLoads += 1;
       let released = false;
       const release = () => {
         if (!released) {
           released = true;
           activeMainLoads = Math.max(0, activeMainLoads - 1);
+          if (this.activeRelease === release) {
+            this.activeRelease = null;
+          }
         }
       };
+      this.activeRelease = release;
 
       const wrappedCallbacks: LoaderCallbacks<FragmentLoaderContext> = {
         ...callbacks,
@@ -326,11 +372,16 @@ export function createCachedDriveFragmentLoader(
         },
       };
       void accessToken;
-      super.load(
-        context,
-        config,
-        wrappedCallbacks as unknown as LoaderCallbacks<LoaderContext>
-      );
+      try {
+        super.load(
+          context,
+          config,
+          wrappedCallbacks as unknown as LoaderCallbacks<LoaderContext>
+        );
+      } catch (err) {
+        release();
+        throw err;
+      }
     }
   }
 

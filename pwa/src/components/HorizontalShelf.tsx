@@ -13,6 +13,7 @@ export function HorizontalShelf({
 }) {
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const suppressClickRef = useRef(false);
+  const suppressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cleanupDragRef = useRef<(() => void) | null>(null);
   const momentumRafRef = useRef<number | null>(null);
 
@@ -27,6 +28,10 @@ export function HorizontalShelf({
     return () => {
       cleanupDragRef.current?.();
       stopMomentum();
+      if (suppressTimerRef.current) {
+        clearTimeout(suppressTimerRef.current);
+        suppressTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -77,6 +82,7 @@ export function HorizontalShelf({
     const cleanup = () => {
       window.removeEventListener("mousemove", onMouseMove);
       window.removeEventListener("mouseup", onMouseUp);
+      window.removeEventListener("blur", onMouseUp);
       if (dragRafId !== null) {
         cancelAnimationFrame(dragRafId);
         dragRafId = null;
@@ -93,8 +99,10 @@ export function HorizontalShelf({
       if (!moved) return;
 
       suppressClickRef.current = true;
-      setTimeout(() => {
+      if (suppressTimerRef.current) clearTimeout(suppressTimerRef.current);
+      suppressTimerRef.current = setTimeout(() => {
         suppressClickRef.current = false;
+        suppressTimerRef.current = null;
       }, 60);
 
       const now = performance.now();
@@ -107,14 +115,15 @@ export function HorizontalShelf({
         vx = Math.max(-4.5, Math.min(4.5, vx));
         if (Math.abs(vx) > 0.08) {
           let prevTime = now;
+          const maxScroll = Math.max(0, el.scrollWidth - el.clientWidth);
+          let currentScroll = el.scrollLeft;
           const stepMomentum = (frameNow: number) => {
             const frameDt = Math.min(48, Math.max(1, frameNow - prevTime));
             prevTime = frameNow;
-            const maxScroll = el.scrollWidth - el.clientWidth;
-            const next = el.scrollLeft - vx * frameDt;
-            el.scrollLeft = next;
+            currentScroll = Math.max(0, Math.min(maxScroll, currentScroll - vx * frameDt));
+            el.scrollLeft = currentScroll;
             vx *= Math.pow(0.945, frameDt / 16.667);
-            if (Math.abs(vx) < 0.015 || el.scrollLeft <= 0 || el.scrollLeft >= maxScroll) {
+            if (Math.abs(vx) < 0.015 || currentScroll <= 0 || currentScroll >= maxScroll) {
               momentumRafRef.current = null;
               return;
             }
@@ -129,6 +138,7 @@ export function HorizontalShelf({
     cleanupDragRef.current = cleanup;
     window.addEventListener("mousemove", onMouseMove);
     window.addEventListener("mouseup", onMouseUp);
+    window.addEventListener("blur", onMouseUp);
   };
 
   return (

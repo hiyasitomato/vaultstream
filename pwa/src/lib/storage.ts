@@ -59,9 +59,13 @@ export function clearCachedVaultConfig(folderId: string): void {
   }
 }
 
-function purgeLegacyLocalStorageVideoCaches(): void {
+function removeLegacyLocalStorageVideoCache(folderId?: string): void {
   if (typeof window === "undefined") return;
   try {
+    if (folderId) {
+      window.localStorage.removeItem(`${VIDEO_LIST_CACHE_PREFIX}${folderId}`);
+      return;
+    }
     const keysToRemove: string[] = [];
     for (let i = 0; i < window.localStorage.length; i += 1) {
       const k = window.localStorage.key(i);
@@ -93,29 +97,33 @@ export async function loadCachedVideoListAsync<T>(folderId: string): Promise<T[]
   if (!folderId) return null;
   const fromDb = await loadCachedLibraryFromDb<T>(folderId);
   if (fromDb && fromDb.length > 0) {
-    purgeLegacyLocalStorageVideoCaches();
+    removeLegacyLocalStorageVideoCache(folderId);
     return fromDb;
   }
   // One-time seamless migration if a legacy localStorage cache exists
   const legacy = loadCachedVideoList(folderId) as T[] | null;
   if (legacy && legacy.length > 0) {
-    saveCachedLibraryToDb(folderId, legacy).catch(() => undefined);
-    purgeLegacyLocalStorageVideoCaches();
+    try {
+      await saveCachedLibraryToDb(folderId, legacy);
+      removeLegacyLocalStorageVideoCache(folderId);
+    } catch {
+      // Keep legacy cache if IndexedDB write failed
+    }
     return legacy;
   }
-  purgeLegacyLocalStorageVideoCaches();
   return null;
 }
 
 export function saveCachedVideoList(folderId: string, items: unknown[]): void {
   if (!folderId) return;
-  purgeLegacyLocalStorageVideoCaches();
-  saveCachedLibraryToDb(folderId, items).catch(() => undefined);
+  saveCachedLibraryToDb(folderId, items)
+    .then(() => removeLegacyLocalStorageVideoCache(folderId))
+    .catch(() => undefined);
 }
 
 export function clearCachedVideoList(folderId: string): void {
   if (!folderId) return;
-  purgeLegacyLocalStorageVideoCaches();
+  removeLegacyLocalStorageVideoCache(folderId);
   clearCachedLibraryFromDb(folderId).catch(() => undefined);
 }
 
@@ -126,21 +134,33 @@ export interface SavedAuthSession {
 
 export function loadSavedPassphrase(): string {
   if (typeof window === "undefined") return "";
-  return window.localStorage.getItem(SAVED_PASSPHRASE_KEY) ?? "";
+  try {
+    return window.localStorage.getItem(SAVED_PASSPHRASE_KEY) ?? "";
+  } catch {
+    return "";
+  }
 }
 
 export function savePassphrase(passphrase: string): void {
   if (typeof window === "undefined") return;
-  if (!passphrase) {
-    window.localStorage.removeItem(SAVED_PASSPHRASE_KEY);
-  } else {
-    window.localStorage.setItem(SAVED_PASSPHRASE_KEY, passphrase);
+  try {
+    if (!passphrase) {
+      window.localStorage.removeItem(SAVED_PASSPHRASE_KEY);
+    } else {
+      window.localStorage.setItem(SAVED_PASSPHRASE_KEY, passphrase);
+    }
+  } catch {
+    // Ignore storage quota / private mode errors
   }
 }
 
 export function clearSavedPassphrase(): void {
   if (typeof window === "undefined") return;
-  window.localStorage.removeItem(SAVED_PASSPHRASE_KEY);
+  try {
+    window.localStorage.removeItem(SAVED_PASSPHRASE_KEY);
+  } catch {
+    // Ignore
+  }
 }
 
 export function loadAuthSession(): SavedAuthSession | null {
@@ -177,21 +197,33 @@ export function saveAuthSession(accessToken: string, expiresAt: number): void {
 
 export function clearAuthSession(): void {
   if (typeof window === "undefined") return;
-  window.localStorage.removeItem(AUTH_SESSION_KEY);
+  try {
+    window.localStorage.removeItem(AUTH_SESSION_KEY);
+  } catch {
+    // Ignore
+  }
 }
+
+let cachedProgressMap: Record<string, PlaybackProgress> | null = null;
 
 export function loadAllProgress(): Record<string, PlaybackProgress> {
   if (typeof window === "undefined") return {};
+  if (cachedProgressMap) return { ...cachedProgressMap };
   try {
     const raw = window.localStorage.getItem(PROGRESS_KEY);
-    if (!raw) return {};
-    return JSON.parse(raw) as Record<string, PlaybackProgress>;
+    if (!raw) {
+      cachedProgressMap = {};
+      return {};
+    }
+    cachedProgressMap = JSON.parse(raw) as Record<string, PlaybackProgress>;
+    return { ...cachedProgressMap };
   } catch {
     return {};
   }
 }
 
 export function saveAllProgress(all: Record<string, PlaybackProgress>): void {
+  cachedProgressMap = { ...all };
   if (typeof window === "undefined") return;
   try {
     window.localStorage.setItem(PROGRESS_KEY, JSON.stringify(all));
@@ -229,7 +261,7 @@ export function saveVideoProgress(
   duration: number,
   incrementPlayCount = false
 ): PlaybackProgress {
-  const all = loadAllProgress();
+  const all = cachedProgressMap ?? loadAllProgress();
   const prev = all[videoId];
   const next: PlaybackProgress = {
     currentTime: Number.isFinite(currentTime) ? currentTime : prev?.currentTime ?? 0,
@@ -237,9 +269,10 @@ export function saveVideoProgress(
     updatedAt: Date.now(),
     playCount: (prev?.playCount ?? 0) + (incrementPlayCount ? 1 : 0),
   };
+  all[videoId] = next;
+  cachedProgressMap = all;
   if (typeof window !== "undefined") {
     try {
-      all[videoId] = next;
       window.localStorage.setItem(PROGRESS_KEY, JSON.stringify(all));
     } catch {
       // Ignore
@@ -315,22 +348,26 @@ export function mergeSyncedUserData(
   const remoteGlobalTs = remote.updatedAt || 0;
   const preferRemoteGlobal = remoteGlobalTs >= localGlobalTs;
 
-  // 1. Per-video metadata merge (prevents losing recent tags/favorites on refresh or concurrent upload sync!)
+  // 1. Per-video metadata merge (preserves local.videoMeta reference if remote adds no newer changes!)
+  const localMetaMap = local.videoMeta ?? {};
+  const remoteMetaMap = remote.videoMeta ?? {};
   const mergedVideoMeta: Record<string, VideoUserMeta> = {};
   const allVideoIds = new Set<string>([
-    ...Object.keys(local.videoMeta ?? {}),
-    ...Object.keys(remote.videoMeta ?? {}),
+    ...Object.keys(localMetaMap),
+    ...Object.keys(remoteMetaMap),
   ]);
+  let videoMetaChanged = false;
 
   for (const vid of allVideoIds) {
-    const lMeta = local.videoMeta?.[vid];
-    const rMeta = remote.videoMeta?.[vid];
+    const lMeta = localMetaMap[vid];
+    const rMeta = remoteMetaMap[vid];
     if (lMeta && !rMeta) {
-      mergedVideoMeta[vid] = { ...lMeta };
+      mergedVideoMeta[vid] = lMeta;
       continue;
     }
     if (rMeta && !lMeta) {
       mergedVideoMeta[vid] = { ...rMeta };
+      videoMetaChanged = true;
       continue;
     }
     if (!lMeta || !rMeta) continue;
@@ -342,23 +379,49 @@ export function mergeSyncedUserData(
     const primary = pickLocal ? lMeta : rMeta;
     const secondary = pickLocal ? rMeta : lMeta;
 
-    mergedVideoMeta[vid] = {
+    // Pick thumbnail metadata independently by thumbnailUpdatedAt so unrelated edits never clobber custom thumbnails
+    const lThumbTs = lMeta.thumbnailUpdatedAt ? Date.parse(lMeta.thumbnailUpdatedAt) || 0 : 0;
+    const rThumbTs = rMeta.thumbnailUpdatedAt ? Date.parse(rMeta.thumbnailUpdatedAt) || 0 : 0;
+    const thumbSource =
+      lThumbTs > 0 || rThumbTs > 0
+        ? lThumbTs >= rThumbTs
+          ? lMeta
+          : rMeta
+        : primary.thumbnailTimeSec != null
+          ? primary
+          : secondary;
+
+    const mergedEntry: VideoUserMeta = {
       ...primary,
-      thumbnailTimeSec: primary.thumbnailTimeSec ?? secondary.thumbnailTimeSec,
-      thumbnailUpdatedAt: primary.thumbnailUpdatedAt ?? secondary.thumbnailUpdatedAt,
+      thumbnailTimeSec: thumbSource.thumbnailTimeSec ?? secondary.thumbnailTimeSec,
+      thumbnailUpdatedAt: thumbSource.thumbnailUpdatedAt ?? secondary.thumbnailUpdatedAt,
       thumbnailAutoPicked:
-        primary.thumbnailAutoPicked ?? secondary.thumbnailAutoPicked ?? undefined,
+        thumbSource.thumbnailAutoPicked ?? secondary.thumbnailAutoPicked ?? undefined,
       updatedAt: Math.max(lTs, rTs) || undefined,
     };
+
+    if (
+      pickLocal &&
+      mergedEntry.thumbnailTimeSec === lMeta.thumbnailTimeSec &&
+      mergedEntry.thumbnailUpdatedAt === lMeta.thumbnailUpdatedAt &&
+      mergedEntry.updatedAt === lMeta.updatedAt
+    ) {
+      mergedVideoMeta[vid] = lMeta;
+    } else {
+      mergedVideoMeta[vid] = mergedEntry;
+      videoMetaChanged = true;
+    }
   }
 
-  // 2. Custom genres merge: respect explicit customGenresUpdatedAt when present, otherwise newest non-empty list
+  const finalVideoMeta = videoMetaChanged ? mergedVideoMeta : localMetaMap;
+
+  // 2. Custom genres merge: preserve local.customGenres reference when unchanged!
   const lGenresTs = local.customGenresUpdatedAt ?? 0;
   const rGenresTs = remote.customGenresUpdatedAt ?? 0;
   let mergedCustomGenres: CustomGenreDef[];
   if (lGenresTs > 0 || rGenresTs > 0) {
     mergedCustomGenres =
-      lGenresTs >= rGenresTs ? [...(local.customGenres ?? [])] : [...(remote.customGenres ?? [])];
+      lGenresTs >= rGenresTs ? local.customGenres ?? [] : [...(remote.customGenres ?? [])];
   } else {
     const primaryGenres = preferRemoteGlobal
       ? remote.customGenres ?? []
@@ -367,7 +430,13 @@ export function mergeSyncedUserData(
       ? local.customGenres ?? []
       : remote.customGenres ?? [];
     mergedCustomGenres =
-      primaryGenres.length > 0 ? [...primaryGenres] : [...secondaryGenres];
+      primaryGenres.length > 0
+        ? primaryGenres === local.customGenres
+          ? local.customGenres
+          : [...primaryGenres]
+        : secondaryGenres === local.customGenres
+          ? local.customGenres
+          : [...secondaryGenres];
   }
 
   // 3. Progress merge (already per-video newest timestamp)
@@ -382,8 +451,6 @@ export function mergeSyncedUserData(
       : (local.queueIds?.length ?? 0) >= (remote.queueIds?.length ?? 0);
   const mergedQueueIds = useLocalQueue
     ? local.queueIds
-      ? [...local.queueIds]
-      : undefined
     : remote.queueIds
       ? [...remote.queueIds]
       : undefined;
@@ -396,7 +463,7 @@ export function mergeSyncedUserData(
     customGenresUpdatedAt: Math.max(lGenresTs, rGenresTs) || undefined,
     useAutoGenres: preferRemoteGlobal ? remote.useAutoGenres : local.useAutoGenres,
     customGenres: mergedCustomGenres,
-    videoMeta: mergedVideoMeta,
+    videoMeta: finalVideoMeta,
     progress: mergedProgress,
     queueIds: mergedQueueIds,
     queueIndex: mergedQueueIndex,
@@ -415,30 +482,46 @@ export function saveLocalUserData(data: SyncedVaultUserData): void {
 
 export function getSavedClientIdOverride(): string {
   if (typeof window === "undefined") return "";
-  return window.localStorage.getItem(CLIENT_ID_OVERRIDE_KEY) ?? "";
+  try {
+    return window.localStorage.getItem(CLIENT_ID_OVERRIDE_KEY) ?? "";
+  } catch {
+    return "";
+  }
 }
 
 export function setSavedClientIdOverride(value: string): void {
   if (typeof window === "undefined") return;
-  const trimmed = value.trim();
-  if (!trimmed) {
-    window.localStorage.removeItem(CLIENT_ID_OVERRIDE_KEY);
-  } else {
-    window.localStorage.setItem(CLIENT_ID_OVERRIDE_KEY, trimmed);
+  try {
+    const trimmed = value.trim();
+    if (!trimmed) {
+      window.localStorage.removeItem(CLIENT_ID_OVERRIDE_KEY);
+    } else {
+      window.localStorage.setItem(CLIENT_ID_OVERRIDE_KEY, trimmed);
+    }
+  } catch {
+    // Ignore storage write errors
   }
 }
 
 export function getSavedFolderIdOverride(): string {
   if (typeof window === "undefined") return "";
-  return window.localStorage.getItem(FOLDER_ID_OVERRIDE_KEY) ?? "";
+  try {
+    return window.localStorage.getItem(FOLDER_ID_OVERRIDE_KEY) ?? "";
+  } catch {
+    return "";
+  }
 }
 
 export function setSavedFolderIdOverride(value: string): void {
   if (typeof window === "undefined") return;
-  const trimmed = value.trim();
-  if (!trimmed) {
-    window.localStorage.removeItem(FOLDER_ID_OVERRIDE_KEY);
-  } else {
-    window.localStorage.setItem(FOLDER_ID_OVERRIDE_KEY, trimmed);
+  try {
+    const trimmed = value.trim();
+    if (!trimmed) {
+      window.localStorage.removeItem(FOLDER_ID_OVERRIDE_KEY);
+    } else {
+      window.localStorage.setItem(FOLDER_ID_OVERRIDE_KEY, trimmed);
+    }
+  } catch {
+    // Ignore storage write errors
   }
 }

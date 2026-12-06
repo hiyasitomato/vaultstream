@@ -258,11 +258,28 @@ export function getGenreStyle(
   return assigned;
 }
 
+const allowedGenreSetCache = new WeakMap<CustomGenreDef[], Set<string>>();
+
+function getCachedAllowedGenreSet(customGenres?: CustomGenreDef[]): Set<string> | undefined {
+  if (!customGenres || customGenres.length === 0) return undefined;
+  let cached = allowedGenreSetCache.get(customGenres);
+  if (!cached) {
+    cached = new Set(customGenres.map((g) => g.name));
+    allowedGenreSetCache.set(customGenres, cached);
+  }
+  return cached;
+}
+
+const COMPILED_GENRE_RULES = GENRE_RULES.map((rule) => ({
+  name: rule.name,
+  keywords: rule.keywords.map((kw) => kw.normalize("NFKC").toLowerCase()),
+}));
+
 export function extractAutoGenres(
   video: VaultVideoItem,
   allowedCustomGenres?: Set<string>
 ): string[] {
-  const haystack = `${video.title} ${video.sourceFileName ?? ""}`.toLowerCase();
+  const haystack = `${video.title} ${video.sourceFileName ?? ""}`.normalize("NFKC").toLowerCase();
   const matched = new Set<string>();
 
   if (video.manifest?.genres) {
@@ -279,11 +296,11 @@ export function extractAutoGenres(
     }
   }
 
-  for (const rule of GENRE_RULES) {
+  for (const rule of COMPILED_GENRE_RULES) {
     if (allowedCustomGenres && !allowedCustomGenres.has(rule.name)) {
       continue;
     }
-    if (rule.keywords.some((kw) => haystack.includes(kw.toLowerCase()))) {
+    if (rule.keywords.some((kw) => haystack.includes(kw))) {
       matched.add(rule.name);
     }
   }
@@ -297,25 +314,24 @@ export function getEffectiveGenres(
   useAutoGenres: boolean,
   customGenres?: CustomGenreDef[]
 ): string[] {
-  const removed = new Set(userMeta?.removedGenres ?? []);
-  const allowedSet =
-    customGenres && customGenres.length > 0
-      ? new Set(customGenres.map((g) => g.name))
-      : undefined;
+  const removed = userMeta?.removedGenres?.length ? new Set(userMeta.removedGenres) : null;
+  const allowedSet = getCachedAllowedGenreSet(customGenres);
   const result = new Set<string>();
 
   if (useAutoGenres) {
     for (const g of extractAutoGenres(video, allowedSet)) {
-      if (!removed.has(g)) {
+      if (!removed?.has(g)) {
         result.add(g);
       }
     }
   }
 
-  for (const g of userMeta?.addedGenres ?? []) {
-    const trimmed = g.trim();
-    if (trimmed && !removed.has(trimmed)) {
-      result.add(trimmed);
+  if (userMeta?.addedGenres) {
+    for (const g of userMeta.addedGenres) {
+      const trimmed = g.trim();
+      if (trimmed && !removed?.has(trimmed)) {
+        result.add(trimmed);
+      }
     }
   }
 

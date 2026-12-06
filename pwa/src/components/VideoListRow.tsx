@@ -1,6 +1,6 @@
 "use client";
 
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { Camera, Check, Film, Heart, ListChecks, ListPlus, Play, Plus, Tag } from "lucide-react";
 import {
   driveFetchCachedThumbnailUrl,
@@ -10,6 +10,7 @@ import {
   prewarmVideoForInstantPlay,
 } from "@/lib/drive";
 import { getContentGenresOnly, getGenreStyle } from "@/lib/genres";
+import { observeElementOnce } from "@/lib/sharedObserver";
 import type { CustomGenreDef, PlaybackProgress, VaultVideoItem } from "@/lib/types";
 
 const ROW_DATE_FORMATTER = new Intl.DateTimeFormat("ja-JP", {
@@ -28,6 +29,7 @@ interface VideoListRowProps {
   isInQueue?: boolean;
   progress?: PlaybackProgress;
   thumbnailTimeSec?: number;
+  thumbnailAutoPicked?: boolean;
   thumbVersion?: number;
   selectionMode?: boolean;
   isSelected?: boolean;
@@ -51,6 +53,7 @@ function VideoListRow({
   isInQueue = false,
   progress,
   thumbnailTimeSec,
+  thumbnailAutoPicked = false,
   thumbVersion = 0,
   selectionMode = false,
   isSelected = false,
@@ -84,35 +87,19 @@ function VideoListRow({
 
   useEffect(() => {
     const el = rowRef.current;
-    if (!el || typeof IntersectionObserver === "undefined") {
-      setInView(true);
-      setIsVisibleNow(true);
-      return;
-    }
-    const preloadObserver = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((e) => e.isIntersecting)) {
-          setInView(true);
-          preloadObserver.disconnect();
-        }
+    if (!el) return;
+    const unsubPreload = observeElementOnce(el, () => setInView(true), "1400px 200px");
+    const unsubVisible = observeElementOnce(
+      el,
+      () => {
+        setIsVisibleNow(true);
+        setInView(true);
       },
-      { rootMargin: "1400px 200px" }
+      "100px"
     );
-    const visibleObserver = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((e) => e.isIntersecting)) {
-          setIsVisibleNow(true);
-          setInView(true);
-          visibleObserver.disconnect();
-        }
-      },
-      { rootMargin: "100px" }
-    );
-    preloadObserver.observe(el);
-    visibleObserver.observe(el);
     return () => {
-      preloadObserver.disconnect();
-      visibleObserver.disconnect();
+      unsubPreload();
+      unsubVisible();
     };
   }, []);
 
@@ -166,14 +153,16 @@ function VideoListRow({
       ? Math.min(100, Math.max(0, (progress.currentTime / progress.duration) * 100))
       : 0;
 
-  const createdLabel = (() => {
+  const createdLabel = useMemo(() => {
     try {
       const d = new Date(video.createdAt);
       return Number.isNaN(d.getTime()) ? "" : ROW_DATE_FORMATTER.format(d);
     } catch {
       return "";
     }
-  })();
+  }, [video.createdAt]);
+
+  const contentGenres = useMemo(() => getContentGenresOnly(genres), [genres]);
 
   const effectiveThumbTimeSec =
     typeof thumbnailTimeSec === "number" && Number.isFinite(thumbnailTimeSec)
@@ -310,11 +299,19 @@ function VideoListRow({
               onSelect(video, effectiveThumbTimeSec);
             }}
             className={`absolute bottom-1 left-1 inline-flex items-center gap-0.5 rounded px-1 py-0.5 font-mono text-[9px] font-semibold backdrop-blur-sm transition ${
-              isCustomThumbTime
+              isCustomThumbTime && !thumbnailAutoPicked
                 ? "bg-emerald-950/90 text-emerald-200 ring-1 ring-emerald-500/40 hover:bg-emerald-900"
-                : "bg-black/80 text-zinc-300 hover:bg-black hover:text-white"
+                : isCustomThumbTime && thumbnailAutoPicked
+                  ? "bg-sky-950/90 text-sky-200 ring-1 ring-sky-500/30 hover:bg-sky-900"
+                  : "bg-black/80 text-zinc-300 hover:bg-black hover:text-white"
             }`}
-            title={`サムネイルの位置 (${formatDuration(effectiveThumbTimeSec)}) から再生`}
+            title={
+              isCustomThumbTime && !thumbnailAutoPicked
+                ? `サムネイル変更済み (${formatDuration(effectiveThumbTimeSec)}) から再生`
+                : isCustomThumbTime && thumbnailAutoPicked
+                  ? `自動選定サムネイル (${formatDuration(effectiveThumbTimeSec)}) から再生`
+                  : `サムネイルの位置 (${formatDuration(effectiveThumbTimeSec)}) から再生`
+            }
           >
             <Camera className="h-2.5 w-2.5" />
             <span>{formatDuration(effectiveThumbTimeSec)}</span>
@@ -378,7 +375,7 @@ function VideoListRow({
               </span>
             </button>
           )}
-          {getContentGenresOnly(genres).map((genre) => (
+          {contentGenres.map((genre) => (
             <button
               key={genre}
               type="button"
@@ -398,7 +395,7 @@ function VideoListRow({
               className="inline-flex items-center gap-0.5 rounded border border-dashed border-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400 hover:border-zinc-600 hover:text-zinc-200"
             >
               <Plus className="h-2.5 w-2.5" />
-              {getContentGenresOnly(genres).length === 0 ? "ジャンル設定" : ""}
+              {contentGenres.length === 0 ? "ジャンル設定" : ""}
             </button>
           )}
         </div>

@@ -34,10 +34,10 @@ body {
 }
 
 /* Prevent iPadOS / iOS Safari from overlaying native Apple AVPlayer controls on custom player */
-video::-webkit-media-controls,
-video::-webkit-media-controls-enclosure,
-video::-webkit-media-controls-panel,
-video::-webkit-media-controls-start-playback-button {
+video.vault-custom-player::-webkit-media-controls,
+video.vault-custom-player::-webkit-media-controls-enclosure,
+video.vault-custom-player::-webkit-media-controls-panel,
+video.vault-custom-player::-webkit-media-controls-start-playback-button {
   display: none !important;
   -webkit-appearance: none !important;
 }
@@ -59,12 +59,12 @@ video::-webkit-media-controls-start-playback-button {
 
 .cv-card {
   content-visibility: auto;
-  contain-intrinsic-size: 270px;
+  contain-intrinsic-block-size: auto 340px;
 }
 
 .cv-row {
   content-visibility: auto;
-  contain-intrinsic-size: 92px;
+  contain-intrinsic-block-size: auto 92px;
 }
 
 @keyframes ytSheetIn {

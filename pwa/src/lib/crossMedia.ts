@@ -57,10 +57,15 @@ const GENERIC_BADGE_SET = new Set([
 ]);
 
 const GENERIC_NOISE_RE =
-  /(the\s*animation|ova|oav|oad|vol\.?\s*\d+|第\s*[0-9一二三四五六七八九十百]+\s*[話巻部章弾幕回]|#\d+|\b\d+\s*[話巻]|\bep\.?\s*\d+|episode\s*\d+|part\.?\s*\d+|season\s*\d+|\d+期|前編|中編|後編|上巻|中巻|下巻|完結編|特別編|番外編|総集編|冒頭話|プレビュー版|限定版|完全版|無修正|無修整|修正版|特別版|ディレクターズカット|[一二三四五六七八九十]人目|hd|fhd|4k|1080p|720p|480p|libplacebo|anime|comic|manga|アニメ|コミック|漫画|同人誌)/gi;
+  /(the\s*animation|\b(?:ova|oav|oad|hd|fhd)\b|vol\.?\s*\d+|第\s*[0-9一二三四五六七八九十百]+\s*[話巻部章弾幕回]|#\d+|\b\d+\s*[話巻]|\bep\.?\s*\d+|episode\s*\d+|part\.?\s*\d+|season\s*\d+|\d+期|前編|中編|後編|上巻|中巻|下巻|完結編|特別編|番外編|総集編|冒頭話|プレビュー版|限定版|完全版|無修正|無修整|修正版|特別版|ディレクターズカット|[一二三四五六七八九十]人目|\b(?:4k|1080p|720p|480p|libplacebo|anime|comic|manga)\b|アニメ|コミック|漫画|同人誌)/gi;
 
 const SERIES_SPLIT_RE =
-  /(?:the\s*animation|ova|oav|oad|vol\.?\s*\d+|第\s*[0-9一二三四五六七八九十百]+\s*[話巻部章弾幕回]|#\d+|\b\d+\s*[話巻]|\bep\.?\s*\d+|episode\s*\d+|part\.?\s*\d+|season\s*\d+|\d+期|前編|中編|後編|上巻|中巻|下巻|完結編|特別編|番外編|総集編|冒頭話|プレビュー版|限定版|[一二三四五六七八九十]人目|[\s\-・_]+(?:i{1,3}|iv|vi{0,3}|v|ix|x)\b|\s*[〜～「『─―])/i;
+  /(?:the\s*animation|\b(?:ova|oav|oad)\b|vol\.?\s*\d+|第\s*[0-9一二三四五六七八九十百]+\s*[話巻部章弾幕回]|#\d+|\b\d+\s*[話巻]|\bep\.?\s*\d+|episode\s*\d+|part\.?\s*\d+|season\s*\d+|\d+期|前編|中編|後編|上巻|中巻|下巻|完結編|特別編|番外編|総集編|冒頭話|プレビュー版|限定版|[一二三四五六七八九十]人目|[\s\-・_]+(?:i{1,3}|iv|vi{0,3}|v|ix|x)\b|\s*[〜～「『─―])/i;
+
+const JA_NATURAL_COLLATOR = new Intl.Collator("ja", {
+  numeric: true,
+  sensitivity: "base",
+});
 
 function romanToInt(raw: string): number | null {
   const s = raw.toUpperCase().trim();
@@ -102,6 +107,12 @@ function kanjiNumToInt(raw: string): number | null {
   if (raw in map) return map[raw];
   if (raw.startsWith("十") && raw.length === 2 && raw[1] in map) {
     return 10 + map[raw[1]];
+  }
+  const tenIdx = raw.indexOf("十");
+  if (tenIdx === 1 && raw[0] in map) {
+    const tens = map[raw[0]] * 10;
+    if (raw.length === 2) return tens;
+    if (raw.length === 3 && raw[2] in map) return tens + map[raw[2]];
   }
   return null;
 }
@@ -157,8 +168,8 @@ export function extractEpisodeOrderKey(title: string): number {
     if (Number.isFinite(parsed)) return parsed;
   }
 
-  // Kanji episode/volume markers: 第一話, 二人目
-  const kanjiMatch = clean.match(/(?:第\s*([零〇一壱二弐三参四五六七八九十]{1,2})\s*[話巻部章弾幕回]|([一二三四五六七八九十])人目)/);
+  // Kanji episode/volume markers: 第一話, 二十一話, 二人目
+  const kanjiMatch = clean.match(/(?:第\s*([零〇一壱二弐三参四五六七八九十]{1,3})\s*[話巻部章弾幕回]|([一二三四五六七八九十])人目)/);
   if (kanjiMatch) {
     const val = kanjiNumToInt(kanjiMatch[1] || kanjiMatch[2]);
     if (val !== null) return val;
@@ -192,6 +203,14 @@ export function compareSeriesOrder(a: VaultVideoItem, b: VaultVideoItem): number
   const orderB = extractEpisodeOrderKey(b.title);
   if (orderA !== orderB) return orderA - orderB;
   return naturalTitleCompare(a.title, b.title);
+}
+
+function sortBySeriesOrder(items: VaultVideoItem[]): VaultVideoItem[] {
+  if (items.length <= 1) return items.slice();
+  return items
+    .map((item) => ({ item, order: extractEpisodeOrderKey(item.title) }))
+    .sort((a, b) => (a.order !== b.order ? a.order - b.order : naturalTitleCompare(a.item.title, b.item.title)))
+    .map((entry) => entry.item);
 }
 
 function getCleanSeriesBadge(title: string): string | null {
@@ -241,26 +260,37 @@ function isSameSeriesCandidate(
   return false;
 }
 
+let lcsPrevBuf = new Uint16Array(128);
+let lcsCurrBuf = new Uint16Array(128);
+
 function longestCommonSubstringLen(a: string, b: string): number {
   if (!a || !b) return 0;
   let best = 0;
   const n = a.length;
   const m = b.length;
-  // Compact 1D DP for O(n*m) time and O(m) memory (titles are short, ~5-40 chars)
-  const prev = new Uint16Array(m + 1);
-  const curr = new Uint16Array(m + 1);
+  const needed = m + 1;
+  if (lcsPrevBuf.length < needed) {
+    const nextSize = Math.max(needed, lcsPrevBuf.length * 2);
+    lcsPrevBuf = new Uint16Array(nextSize);
+    lcsCurrBuf = new Uint16Array(nextSize);
+  }
+  // Compact 1D DP with reusable buffers (zero per-call typed array allocations)
+  lcsPrevBuf.fill(0, 0, needed);
+  lcsCurrBuf.fill(0, 0, needed);
   for (let i = 1; i <= n; i += 1) {
     const ca = a.charCodeAt(i - 1);
     for (let j = 1; j <= m; j += 1) {
       if (ca === b.charCodeAt(j - 1)) {
-        const val = prev[j - 1] + 1;
-        curr[j] = val;
+        const val = lcsPrevBuf[j - 1] + 1;
+        lcsCurrBuf[j] = val;
         if (val > best) best = val;
       } else {
-        curr[j] = 0;
+        lcsCurrBuf[j] = 0;
       }
     }
-    prev.set(curr);
+    const tmp = lcsPrevBuf;
+    lcsPrevBuf = lcsCurrBuf;
+    lcsCurrBuf = tmp;
   }
   return best;
 }
@@ -287,7 +317,7 @@ export function computeCrossMediaScore(normA: string, normB: string): number {
 }
 
 function naturalTitleCompare(a: string, b: string): number {
-  return a.localeCompare(b, "ja", { numeric: true, sensitivity: "base" });
+  return JA_NATURAL_COLLATOR.compare(a, b);
 }
 
 export function buildCrossMediaIndex(items: VaultVideoItem[]): CrossMediaIndex {
@@ -301,20 +331,68 @@ export function buildCrossMediaIndex(items: VaultVideoItem[]): CrossMediaIndex {
     return { linkedById, sets };
   }
 
-  const normVideos = videos.map((v) => ({
-    item: v,
-    norm: normalizeCrossMediaTitle(v.title),
-  }));
+  const normVideos = videos
+    .map((v) => ({
+      item: v,
+      norm: normalizeCrossMediaTitle(v.title),
+    }))
+    .filter((nv) => nv.norm.length >= 3);
+
+  // Build 4-gram & exact-3-char inverted index so we skip obviously unrelated O(M*V) pairs!
+  const exact3Map = new Map<string, number[]>();
+  const ngramMap = new Map<string, number[]>();
+  for (let idx = 0; idx < normVideos.length; idx += 1) {
+    const norm = normVideos[idx].norm;
+    if (norm.length === 3) {
+      let arr = exact3Map.get(norm);
+      if (!arr) {
+        arr = [];
+        exact3Map.set(norm, arr);
+      }
+      arr.push(idx);
+    } else {
+      const seenNgrams = new Set<string>();
+      for (let i = 0; i <= norm.length - 4; i += 1) {
+        const gram = norm.slice(i, i + 4);
+        if (seenNgrams.has(gram)) continue;
+        seenNgrams.add(gram);
+        let arr = ngramMap.get(gram);
+        if (!arr) {
+          arr = [];
+          ngramMap.set(gram, arr);
+        }
+        arr.push(idx);
+      }
+    }
+  }
 
   const videoMatchesMap = new Map<string, Array<{ manga: VaultVideoItem; score: number }>>();
+  const candidateIndices = new Set<number>();
 
   for (const manga of mangas) {
     const normM = normalizeCrossMediaTitle(manga.title);
     if (normM.length < 3) continue;
 
+    candidateIndices.clear();
+    if (normM.length === 3) {
+      const exactHits = exact3Map.get(normM);
+      if (exactHits) {
+        for (const idx of exactHits) candidateIndices.add(idx);
+      }
+    } else {
+      for (let i = 0; i <= normM.length - 4; i += 1) {
+        const hits = ngramMap.get(normM.slice(i, i + 4));
+        if (hits) {
+          for (const idx of hits) candidateIndices.add(idx);
+        }
+      }
+    }
+
+    if (candidateIndices.size === 0) continue;
+
     const matchedVideos: Array<{ video: VaultVideoItem; score: number }> = [];
-    for (const nv of normVideos) {
-      if (nv.norm.length < 3) continue;
+    for (const idx of candidateIndices) {
+      const nv = normVideos[idx];
       const sc = computeCrossMediaScore(normM, nv.norm);
       if (sc > 0) {
         matchedVideos.push({ video: nv.item, score: sc });
@@ -325,15 +403,11 @@ export function buildCrossMediaIndex(items: VaultVideoItem[]): CrossMediaIndex {
     }
 
     if (matchedVideos.length > 0) {
-      matchedVideos.sort((a, b) => {
-        if (b.score !== a.score) return b.score - a.score;
-        return naturalTitleCompare(a.video.title, b.video.title);
-      });
-      // Sort episodes naturally if scores are similar (e.g. Ep 1, Ep 2, Ep 3...)
-      const maxScore = matchedVideos[0].score;
-      const topVideos = matchedVideos
-        .map((m) => m.video)
-        .sort(compareSeriesOrder);
+      let maxScore = 0;
+      for (const m of matchedVideos) {
+        if (m.score > maxScore) maxScore = m.score;
+      }
+      const topVideos = sortBySeriesOrder(matchedVideos.map((m) => m.video));
       linkedById[manga.id] = topVideos;
       sets.push({
         manga,
@@ -430,7 +504,7 @@ export function findSeriesAndRelatedVideos(
   }
 
   // Sort full series including activeVideo to determine exact chronological next episode!
-  const fullSeries = [activeVideo, ...seriesMatches].sort(compareSeriesOrder);
+  const fullSeries = sortBySeriesOrder([activeVideo, ...seriesMatches]);
   const activeSeriesIdx = fullSeries.findIndex((v) => v.id === activeVideo.id);
   const nextSeriesVideo =
     activeSeriesIdx >= 0 && activeSeriesIdx + 1 < fullSeries.length
@@ -444,7 +518,7 @@ export function findSeriesAndRelatedVideos(
           ...fullSeries.slice(activeSeriesIdx + 1),
           ...fullSeries.slice(0, activeSeriesIdx),
         ]
-      : seriesMatches.sort(compareSeriesOrder);
+      : sortBySeriesOrder(seriesMatches);
 
   // YouTube Watch-Page Up-Next ranking:
   // Combines studio/brand/creator affinity, multi-tag similarity, unwatched freshness, and favorite affinity.
@@ -560,6 +634,5 @@ export function findSeriesManga(
     }
   }
 
-  matches.sort(compareSeriesOrder);
-  return matches;
+  return sortBySeriesOrder(matches);
 }

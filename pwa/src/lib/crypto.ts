@@ -78,14 +78,17 @@ export async function encryptAesGcmBytes(
   masterKey: CryptoKey
 ): Promise<Uint8Array> {
   const iv = window.crypto.getRandomValues(new Uint8Array(12));
-  const plainBuffer = plainBytes.buffer.slice(
-    plainBytes.byteOffset,
-    plainBytes.byteOffset + plainBytes.byteLength
-  ) as ArrayBuffer;
+  const plainInput: BufferSource =
+    plainBytes.byteOffset === 0 && plainBytes.byteLength === plainBytes.buffer.byteLength
+      ? (plainBytes.buffer as ArrayBuffer)
+      : (plainBytes.buffer.slice(
+          plainBytes.byteOffset,
+          plainBytes.byteOffset + plainBytes.byteLength
+        ) as ArrayBuffer);
   const cipherBuffer = await window.crypto.subtle.encrypt(
     { name: "AES-GCM", iv },
     masterKey,
-    plainBuffer
+    plainInput
   );
   const cipherBytes = new Uint8Array(cipherBuffer);
   const combined = new Uint8Array(12 + cipherBytes.byteLength);
@@ -108,13 +111,13 @@ export async function decryptAesGcmBytes(
   if (encryptedPayload.byteLength < 28) {
     throw new Error("暗号化データが破損しています");
   }
-  const iv = encryptedPayload.slice(0, 12);
-  const ciphertext = encryptedPayload.slice(12);
+  const iv = encryptedPayload.subarray(0, 12);
+  const ciphertext = encryptedPayload.subarray(12);
 
   const plainBuffer = await window.crypto.subtle.decrypt(
-    { name: "AES-GCM", iv },
+    { name: "AES-GCM", iv: iv as BufferSource },
     masterKey,
-    ciphertext
+    ciphertext as BufferSource
   );
   return new Uint8Array(plainBuffer);
 }
@@ -131,6 +134,9 @@ export async function unlockVaultWithPassphrase(
   passphrase: string,
   config: VaultConfig
 ): Promise<CryptoKey> {
+  if (typeof window === "undefined" || !window.crypto?.subtle) {
+    throw new Error("暗号化API (WebCrypto) が利用できません。HTTPS環境で開いてください。");
+  }
   const key = await deriveMasterKey(
     passphrase,
     config.salt,
@@ -143,7 +149,13 @@ export async function unlockVaultWithPassphrase(
       throw new Error("INVALID_PASSPHRASE");
     }
     return key;
-  } catch {
-    throw new Error("パスワードが正しくありません。");
+  } catch (err) {
+    if (
+      err instanceof Error &&
+      (err.message === "INVALID_PASSPHRASE" || err.name === "OperationError")
+    ) {
+      throw new Error("パスワードが正しくありません。");
+    }
+    throw new Error("暗号化設定 (vault.json) の復号に失敗しました。");
   }
 }

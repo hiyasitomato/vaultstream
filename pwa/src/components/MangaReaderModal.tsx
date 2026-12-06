@@ -39,6 +39,8 @@ import {
   updateThumbnailInDrive,
 } from "@/lib/drive";
 import type { RelatedWorkRecommendation } from "@/lib/crossMedia";
+import { acquireBodyScrollLock } from "@/lib/bodyScrollLock";
+import { observeElementOnce, observeElementVisibility } from "@/lib/sharedObserver";
 import { saveVideoProgress } from "@/lib/storage";
 import type { PlaybackProgress, VaultVideoItem } from "@/lib/types";
 
@@ -147,7 +149,7 @@ type SpreadMode = "single" | "double";
 
 const SLIDE_INTERVAL_PRESETS = [2, 3, 5, 8, 12, 15];
 
-function LazyVerticalMangaPage({
+const LazyVerticalMangaPage = memo(function LazyVerticalMangaPage({
   fileId,
   mimeType,
   pageNumber,
@@ -169,28 +171,27 @@ function LazyVerticalMangaPage({
   const ref = useRef<HTMLDivElement | null>(null);
   const [inView, setInView] = useState(false);
   const [url, setUrl] = useState<string | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
 
   useEffect(() => {
     const el = ref.current;
-    if (!el || typeof IntersectionObserver === "undefined") {
-      setInView(true);
-      return;
-    }
-    const io = new IntersectionObserver(
-      (entries) => {
-        for (const e of entries) {
-          if (e.isIntersecting) {
-            setInView(true);
-            if (e.intersectionRatio > 0.25) {
-              onVisible(pageNumber - 1);
-            }
-          }
+    if (!el) return;
+    const unsubLoad = observeElementOnce(el, () => setInView(true), "900px 0px");
+    const unsubVis = observeElementVisibility(
+      el,
+      (isVis) => {
+        if (isVis) {
+          setInView(true);
+          onVisible(pageNumber - 1);
         }
       },
-      { rootMargin: "900px 0px", threshold: [0.01, 0.3] }
+      "0px",
+      0.3
     );
-    io.observe(el);
-    return () => io.disconnect();
+    return () => {
+      unsubLoad();
+      unsubVis();
+    };
   }, [pageNumber, onVisible]);
 
   useEffect(() => {
@@ -208,7 +209,7 @@ function LazyVerticalMangaPage({
     return () => {
       active = false;
     };
-  }, [inView, fileId, accessToken, encrypted, masterKey, mimeType, onAuthExpired]);
+  }, [inView, fileId, accessToken, encrypted, masterKey, mimeType, onAuthExpired, retryNonce]);
 
   return (
     <div
@@ -222,7 +223,14 @@ function LazyVerticalMangaPage({
         <img
           src={url}
           alt={`Page ${pageNumber}`}
-          className="h-auto w-full select-none object-contain drop-shadow-[0_18px_45px_rgba(0,0,0,0.8)]"
+          decoding="async"
+          onError={() => {
+            if (retryNonce < 1) {
+              setUrl(null);
+              setRetryNonce((n) => n + 1);
+            }
+          }}
+          className="h-auto w-full select-none object-contain"
           draggable={false}
         />
       ) : (
@@ -233,7 +241,7 @@ function LazyVerticalMangaPage({
       )}
     </div>
   );
-}
+});
 
 export default function MangaReaderModal({
   manga,
@@ -283,8 +291,12 @@ export default function MangaReaderModal({
   );
 
   const [pageIdx, setPageIdx] = useState<number>(() => computeStartIdx(initialProgress));
+  const pageIdxRef = useRef(pageIdx);
+  pageIdxRef.current = pageIdx;
   const lastMangaIdRef = useRef<string>(manga.id);
   const [readingMode, setReadingMode] = useState<ReadingMode>("rtl");
+  const readingModeRef = useRef<ReadingMode>(readingMode);
+  readingModeRef.current = readingMode;
   const [spreadMode, setSpreadMode] = useState<SpreadMode>("single");
   const [hudVisible, setHudVisible] = useState(true);
 
@@ -487,7 +499,7 @@ export default function MangaReaderModal({
     };
   }, [pageIdx, pages, totalPages, accessToken, manga.encrypted, masterKey, readingMode]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // High-speed 6-parallel background full-manga preloader (pulls entire book into RAM + IndexedDB!)
+  // High-speed 6-parallel background full-manga preloader (batched state updates -> zero render storm!)
   useEffect(() => {
     if (totalPages === 0) {
       setCachedCount(0);
@@ -496,15 +508,46 @@ export default function MangaReaderModal({
     let cancelled = false;
     const isEnc = Boolean(manga.encrypted);
 
-    const recount = () => {
+    const countedFileIds = new Set<string>();
+    for (const p of pages) {
+      if (hasMangaPageCached(p.fileId, isEnc)) countedFileIds.add(p.fileId);
+    }
+    setCachedCount(countedFileIds.size);
+
+    const pendingUrls = new Map<number, string>();
+    let countDirty = false;
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const flushBatch = () => {
+      flushTimer = null;
       if (cancelled) return;
-      let count = 0;
-      for (const p of pages) {
-        if (hasMangaPageCached(p.fileId, isEnc)) count += 1;
+      if (pendingUrls.size > 0 && readingModeRef.current !== "vertical") {
+        const snapshot = Array.from(pendingUrls.entries());
+        pendingUrls.clear();
+        setPageUrls((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const [idx, u] of snapshot) {
+            if (next[idx] !== u) {
+              next[idx] = u;
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+      } else {
+        pendingUrls.clear();
       }
-      setCachedCount(count);
+      if (countDirty) {
+        countDirty = false;
+        setCachedCount(countedFileIds.size);
+      }
     };
-    recount();
+
+    const scheduleFlush = () => {
+      if (flushTimer !== null) return;
+      flushTimer = setTimeout(flushBatch, 280);
+    };
 
     const startIdx = computeStartIdx(initialProgressRef.current);
     const queuedSet = new Set<number>();
@@ -527,8 +570,8 @@ export default function MangaReaderModal({
         pushIdx(Math.round((s / (sampleCount - 1)) * (totalPages - 1)));
       }
     }
-    // 3. Remaining pages up to 280 pages around current position (memory-safe for huge omnibuses)
-    const maxPreload = Math.min(totalPages, 280);
+    // 3. Remaining pages up to 220 pages around current position (memory-safe on iPadOS)
+    const maxPreload = Math.min(totalPages, 220);
     for (let i = 0; i < maxPreload; i += 1) {
       pushIdx((startIdx + i) % totalPages);
     }
@@ -549,8 +592,14 @@ export default function MangaReaderModal({
             "low"
           );
           if (!cancelled) {
-            setPageUrls((prev) => (prev[idx] === url ? prev : { ...prev, [idx]: url }));
-            recount();
+            if (readingModeRef.current !== "vertical") {
+              pendingUrls.set(idx, url);
+            }
+            if (!countedFileIds.has(page.fileId)) {
+              countedFileIds.add(page.fileId);
+              countDirty = true;
+            }
+            scheduleFlush();
           }
         } catch {
           // Ignore individual background prefetch failure
@@ -560,19 +609,23 @@ export default function MangaReaderModal({
 
     const timer = setTimeout(() => {
       if (!cancelled) {
-        Promise.all(Array.from({ length: 6 }, () => worker())).catch(() => undefined);
+        Promise.all(Array.from({ length: 6 }, () => worker()))
+          .then(() => flushBatch())
+          .catch(() => undefined);
       }
     }, 150);
 
     return () => {
       cancelled = true;
       clearTimeout(timer);
+      if (flushTimer !== null) clearTimeout(flushTimer);
     };
-  }, [manga.id, pages, totalPages, accessToken, manga.encrypted, masterKey, computeStartIdx]);
+  }, [manga.id, pages, totalPages, accessToken, manga.encrypted, masterKey, computeStartIdx, setPageUrls]);
 
   const goNext = useCallback(() => {
-    if (pageIdx + stepSize < totalPages) {
-      setPageIdx(pageIdx + stepSize);
+    const cur = pageIdxRef.current;
+    if (cur + stepSize < totalPages) {
+      setPageIdx(cur + stepSize);
       return;
     }
     if (nextQueueItem && onSelectQueueIndex && nextQueueTargetIdx >= 0) {
@@ -589,7 +642,6 @@ export default function MangaReaderModal({
     }
     setAutoSlide(false);
   }, [
-    pageIdx,
     stepSize,
     totalPages,
     loopSlide,
@@ -601,8 +653,9 @@ export default function MangaReaderModal({
   ]);
 
   const goPrev = useCallback(() => {
-    if (pageIdx > 0) {
-      setPageIdx(Math.max(0, pageIdx - stepSize));
+    const cur = pageIdxRef.current;
+    if (cur > 0) {
+      setPageIdx(Math.max(0, cur - stepSize));
       return;
     }
     if (prevQueueItem && onSelectQueueIndex && prevQueueTargetIdx >= 0) {
@@ -613,7 +666,6 @@ export default function MangaReaderModal({
       onSelectManga(prevManga);
     }
   }, [
-    pageIdx,
     stepSize,
     prevQueueItem,
     prevQueueTargetIdx,
@@ -798,10 +850,19 @@ export default function MangaReaderModal({
       (primaryUrl || pages[pageIdx])
   );
 
+  const thumbToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    return () => {
+      if (thumbToastTimerRef.current) clearTimeout(thumbToastTimerRef.current);
+    };
+  }, []);
+
   const showThumbToast = (msg: string) => {
     setThumbNotice(msg);
-    setTimeout(() => {
+    if (thumbToastTimerRef.current) clearTimeout(thumbToastTimerRef.current);
+    thumbToastTimerRef.current = setTimeout(() => {
       setThumbNotice((cur) => (cur === msg ? null : cur));
+      thumbToastTimerRef.current = null;
     }, 2800);
   };
 
@@ -882,72 +943,10 @@ export default function MangaReaderModal({
     }
   };
 
-  const containerPositionClass =
-    hasActiveVideo && splitWithVideo
-      ? "fixed inset-x-0 bottom-0 top-[34dvh] z-40 flex flex-col overflow-hidden bg-[#08080b] lg:inset-y-0 lg:left-[42vw] lg:right-0 lg:top-0 lg:h-[100dvh]"
-      : "fixed inset-0 z-40 flex h-[100dvh] flex-col overflow-hidden bg-[#08080b]";
-
-  if (minimized) {
-    return (
-      <div
-        className={`fixed right-3 z-[75] flex w-[280px] max-w-[calc(100vw-1.5rem)] items-center gap-2.5 rounded-2xl border border-white/15 bg-zinc-950/92 p-2 shadow-2xl shadow-black/70 backdrop-blur-2xl sm:right-4 sm:w-[310px] ${
-          hasActiveVideo ? "bottom-36 md:bottom-24" : "bottom-20 md:bottom-4"
-        }`}
-        role="region"
-        aria-label={`ミニ漫画リーダー: ${manga.title}`}
-      >
-        <button
-          type="button"
-          onClick={() => setMinimized(false)}
-          className="flex min-w-0 flex-1 items-center gap-2.5 text-left transition hover:opacity-90"
-          title="タップして漫画リーダーに戻る"
-        >
-          <PickerThumb
-            item={manga}
-            accessToken={accessToken}
-            masterKey={masterKey}
-            thumbVersion={thumbVersions[manga.id] ?? 0}
-          />
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-1 text-[10px] font-semibold text-amber-300">
-              <BookOpen className="h-3 w-3 shrink-0" />
-              <span>読書中</span>
-              {seriesManga.length > 1 && currentSeriesIdx >= 0 && (
-                <span className="text-zinc-400">
-                  ({currentSeriesIdx + 1}/{seriesManga.length})
-                </span>
-              )}
-            </div>
-            <p className="truncate text-xs font-bold text-white">{manga.title}</p>
-            <p className="font-mono text-[10px] text-zinc-400">
-              P.{pageIdx + 1} / {totalPages}
-            </p>
-          </div>
-          <Maximize2 className="h-4 w-4 shrink-0 text-zinc-400" />
-        </button>
-        <button
-          type="button"
-          onClick={onClose}
-          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-white/10 text-zinc-300 transition hover:bg-rose-500/30 hover:text-white"
-          title="漫画リーダーを閉じる"
-          aria-label="漫画リーダーを閉じる"
-        >
-          <X className="h-3.5 w-3.5" />
-        </button>
-      </div>
-    );
-  }
-
+  // IMPORTANT: All hooks MUST be called unconditionally BEFORE any early return (if (minimized))!
   useEffect(() => {
-    if (minimized || typeof document === "undefined") return;
-    const prevBodyOverflow = document.body.style.overflow;
-    const prevHtmlOverscroll = document.documentElement.style.overscrollBehavior;
-    document.body.style.overflow = "hidden";
-    document.documentElement.style.overscrollBehavior = "none";
-    return () => {
-      document.body.style.overflow = prevBodyOverflow;
-      document.documentElement.style.overscrollBehavior = prevHtmlOverscroll;
-    };
+    if (minimized) return;
+    return acquireBodyScrollLock();
   }, [minimized]);
 
   useEffect(() => {
@@ -1055,6 +1054,62 @@ export default function MangaReaderModal({
     };
   }, [minimized, splitWithVideo, readingMode, goNext, goPrev]);
 
+  const containerPositionClass =
+    hasActiveVideo && splitWithVideo
+      ? "fixed inset-x-0 bottom-0 top-[34dvh] z-40 flex flex-col overflow-hidden bg-[#08080b] lg:inset-y-0 lg:left-[42vw] lg:right-0 lg:top-0 lg:h-[100dvh]"
+      : "fixed inset-0 z-40 flex h-[100dvh] flex-col overflow-hidden bg-[#08080b]";
+
+  if (minimized) {
+    return (
+      <div
+        className={`fixed right-3 z-[75] flex w-[280px] max-w-[calc(100vw-1.5rem)] items-center gap-2.5 rounded-2xl border border-white/15 bg-zinc-950/92 p-2 shadow-2xl shadow-black/70 backdrop-blur-2xl sm:right-4 sm:w-[310px] ${
+          hasActiveVideo ? "bottom-36 md:bottom-24" : "bottom-20 md:bottom-4"
+        }`}
+        role="region"
+        aria-label={`ミニ漫画リーダー: ${manga.title}`}
+      >
+        <button
+          type="button"
+          onClick={() => setMinimized(false)}
+          className="flex min-w-0 flex-1 items-center gap-2.5 text-left transition hover:opacity-90"
+          title="タップして漫画リーダーに戻る"
+        >
+          <PickerThumb
+            item={manga}
+            accessToken={accessToken}
+            masterKey={masterKey}
+            thumbVersion={thumbVersions[manga.id] ?? 0}
+          />
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1 text-[10px] font-semibold text-amber-300">
+              <BookOpen className="h-3 w-3 shrink-0" />
+              <span>読書中</span>
+              {seriesManga.length > 1 && currentSeriesIdx >= 0 && (
+                <span className="text-zinc-400">
+                  ({currentSeriesIdx + 1}/{seriesManga.length})
+                </span>
+              )}
+            </div>
+            <p className="truncate text-xs font-bold text-white">{manga.title}</p>
+            <p className="font-mono text-[10px] text-zinc-400">
+              P.{pageIdx + 1} / {totalPages}
+            </p>
+          </div>
+          <Maximize2 className="h-4 w-4 shrink-0 text-zinc-400" />
+        </button>
+        <button
+          type="button"
+          onClick={onClose}
+          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-white/10 text-zinc-300 transition hover:bg-rose-500/30 hover:text-white"
+          title="漫画リーダーを閉じる"
+          aria-label="漫画リーダーを閉じる"
+        >
+          <X className="h-3.5 w-3.5" />
+        </button>
+      </div>
+    );
+  }
+
   return (
     <div
       ref={modalRootRef}
@@ -1112,14 +1167,14 @@ export default function MangaReaderModal({
               {totalPages > 0 && (
                 <span
                   className={`rounded px-1.5 py-0.5 text-[9px] font-semibold ${
-                    cachedCount >= Math.min(totalPages, 280)
+                    cachedCount >= Math.min(totalPages, 220)
                       ? "bg-emerald-500/20 text-emerald-300"
                       : "bg-zinc-800 text-zinc-300"
                   }`}
                 >
-                  {cachedCount >= Math.min(totalPages, 280)
+                  {cachedCount >= Math.min(totalPages, 220)
                     ? "全ページ読込済"
-                    : `先読み ${Math.round((cachedCount / Math.min(totalPages, 280)) * 100)}%`}
+                    : `先読み ${Math.round((cachedCount / Math.min(totalPages, 220)) * 100)}%`}
                 </span>
               )}
               {autoSlide && <span>• 自動スライド ({slideSec}秒)</span>}
@@ -1528,16 +1583,16 @@ export default function MangaReaderModal({
                     const info = getScrubInfoFromClientX(e.clientX);
                     if (info) {
                       setHoverScrub(info);
-                      setPageIdx(info.idx);
                     }
                   }}
                   onPointerMove={(e) => {
                     const info = getScrubInfoFromClientX(e.clientX);
                     if (info) {
-                      setHoverScrub(info);
-                      if (isDraggingScrubRef.current) {
-                        setPageIdx(info.idx);
-                      }
+                      setHoverScrub((prev) =>
+                        prev && prev.idx === info.idx && Math.abs(prev.visualRatio - info.visualRatio) < 0.004
+                          ? prev
+                          : info
+                      );
                     }
                   }}
                   onPointerUp={(e) => {
