@@ -339,6 +339,7 @@ export default function VideoPlayerModal({
   const isDraggingSeekRef = useRef(false);
   const isDraggingZoomSeekRef = useRef(false);
   const pendingDragRatioRef = useRef<number | null>(null);
+  const pendingSeekTargetRef = useRef<{ sec: number; at: number } | null>(null);
 
   // Precision Zoomed Seekbar ("拡大シーク") + YouTube-style pull-up 5x fine scrub!
   const [zoomSeekOpen, setZoomSeekOpen] = useState(false);
@@ -690,6 +691,7 @@ export default function VideoPlayerModal({
     setZoomWindowCenterSec(0);
     setSpriteGrid({ cols: 6, rows: 6 });
     pendingDragRatioRef.current = null;
+    pendingSeekTargetRef.current = null;
     pendingPreviewSecRef.current = null;
     lastNudgedPreviewSecRef.current = null;
     previewSourceRef.current = null;
@@ -1392,9 +1394,31 @@ export default function VideoPlayerModal({
     controlsVisibleRef.current = controlsVisible;
   }, [controlsVisible]);
 
+  const isSeekInFlight = useCallback((el: HTMLVideoElement): boolean => {
+    if (el.seeking) return true;
+    const pending = pendingSeekTargetRef.current;
+    if (!pending) return false;
+    if (performance.now() - pending.at > 2500) {
+      pendingSeekTargetRef.current = null;
+      return false;
+    }
+    if (Math.abs(el.currentTime - pending.sec) <= 2.0) {
+      pendingSeekTargetRef.current = null;
+      return false;
+    }
+    return true;
+  }, []);
+
   const bumpControlsVisibility = useCallback(() => {
-    if (videoRef.current && Number.isFinite(videoRef.current.currentTime)) {
-      setCurrentTimeSec(videoRef.current.currentTime);
+    const el = videoRef.current;
+    if (
+      el &&
+      Number.isFinite(el.currentTime) &&
+      !isDraggingSeekRef.current &&
+      !isDraggingZoomSeekRef.current &&
+      !isSeekInFlight(el)
+    ) {
+      setCurrentTimeSec(el.currentTime);
     }
     setControlsVisible(true);
     if (hideControlsTimerRef.current) {
@@ -1413,7 +1437,7 @@ export default function VideoPlayerModal({
         setQualityMenuOpen(false);
       }
     }, 5500);
-  }, []);
+  }, [isSeekInFlight]);
 
   // Enforce inline playback on iPadOS/iOS Safari so Apple's native AVPlayer never hijacks our custom UI
   useEffect(() => {
@@ -1557,8 +1581,10 @@ export default function VideoPlayerModal({
   const scrubMainVideoLive = useCallback(
     (rawTargetSec: number, immediate = false) => {
       const el = videoRef.current;
-      if (!el || durationSec <= 0) return;
-      const targetTime = Math.min(durationSec, Math.max(0, rawTargetSec));
+      const liveDur =
+        el && Number.isFinite(el.duration) && el.duration > 0 ? el.duration : durationSec;
+      if (!el || liveDur <= 0) return;
+      const targetTime = Math.min(liveDur, Math.max(0, rawTargetSec));
       const applyNow = () => {
         const curEl = videoRef.current;
         if (!curEl) return;
@@ -1568,6 +1594,7 @@ export default function VideoPlayerModal({
           hlsRef.current.nextLoadLevel = 0;
         }
         lastLiveScrubAtRef.current = performance.now();
+        pendingSeekTargetRef.current = { sec: targetTime, at: lastLiveScrubAtRef.current };
         curEl.currentTime = targetTime;
       };
 
@@ -1616,13 +1643,16 @@ export default function VideoPlayerModal({
         liveScrubTimerRef.current = null;
       }
       const el = videoRef.current;
-      if (el && durationSec > 0) {
-        const targetTime = Math.min(durationSec, Math.max(0, rawFinalSec));
+      const liveDur =
+        el && Number.isFinite(el.duration) && el.duration > 0 ? el.duration : durationSec;
+      if (el && liveDur > 0) {
+        const targetTime = Math.min(liveDur, Math.max(0, rawFinalSec));
         const segUrl = resolveExactSegmentUrl(targetTime);
         abortLowPriorityPrefetches(segUrl ?? undefined);
         if (hlsRef.current && selectedLevel === -1 && qualityLabels.length > 1) {
           hlsRef.current.nextLoadLevel = 0;
         }
+        pendingSeekTargetRef.current = { sec: targetTime, at: performance.now() };
         el.currentTime = targetTime;
         setCurrentTimeSec(targetTime);
       }
@@ -1942,6 +1972,17 @@ export default function VideoPlayerModal({
     handleVolumeChange,
   ]);
 
+  const syncDurationFromEl = useCallback(
+    (el: HTMLVideoElement) => {
+      const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : video.duration;
+      if (dur > 0) {
+        setDurationSec((prev) => (Math.abs(prev - dur) > 0.1 ? dur : prev));
+      }
+      return dur;
+    },
+    [video.duration]
+  );
+
   const handleTimeUpdate = () => {
     const el = videoRef.current;
     if (!el || !Number.isFinite(el.currentTime)) return;
@@ -1952,28 +1993,42 @@ export default function VideoPlayerModal({
 
     const now = Date.now();
     const uiIntervalMs =
-      controlsVisibleRef.current || isMiniMode || menusOrZoomOpenRef.current ? 250 : 1200;
+      controlsVisibleRef.current || isMiniMode || menusOrZoomOpenRef.current ? 100 : 1000;
 
-    if (!isActivelyScrubbing && now - lastUiTimeUpdateRef.current >= uiIntervalMs) {
+    if (!isActivelyScrubbing && !isSeekInFlight(el) && now - lastUiTimeUpdateRef.current >= uiIntervalMs) {
       lastUiTimeUpdateRef.current = now;
       setCurrentTimeSec(el.currentTime);
-      const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : video.duration;
-      if (dur > 0) {
-        setDurationSec((prev) => (Math.abs(prev - dur) > 0.25 ? dur : prev));
-        if (el.buffered.length > 0) {
-          const bufEnd = el.buffered.end(el.buffered.length - 1);
-          const nextBuf = Math.round(Math.min(100, Math.max(0, (bufEnd / dur) * 100)));
-          setBufferedPercent((prev) => (prev === nextBuf ? prev : nextBuf));
+      const dur = syncDurationFromEl(el);
+      if (dur > 0 && el.buffered.length > 0) {
+        let bufEnd = el.buffered.end(el.buffered.length - 1);
+        for (let i = 0; i < el.buffered.length; i += 1) {
+          if (el.buffered.start(i) <= el.currentTime + 0.5 && el.buffered.end(i) >= el.currentTime - 0.5) {
+            bufEnd = el.buffered.end(i);
+            break;
+          }
         }
+        const nextBuf = Math.round(Math.min(100, Math.max(0, (bufEnd / dur) * 100)));
+        setBufferedPercent((prev) => (prev === nextBuf ? prev : nextBuf));
       }
     }
 
-    if (isActivelyScrubbing) return;
+    if (isActivelyScrubbing || isSeekInFlight(el)) return;
     if (now - lastProgressSavedAtRef.current < 8000) return;
     lastProgressSavedAtRef.current = now;
     const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : video.duration;
     const updated = saveVideoProgress(video.id, el.currentTime, dur, false);
     onProgressUpdated(video.id, updated);
+  };
+
+  const handleSeeked = () => {
+    const el = videoRef.current;
+    if (!el || !Number.isFinite(el.currentTime)) return;
+    pendingSeekTargetRef.current = null;
+    syncDurationFromEl(el);
+    if (!isDraggingSeekRef.current && !isDraggingZoomSeekRef.current) {
+      lastUiTimeUpdateRef.current = Date.now();
+      setCurrentTimeSec(el.currentTime);
+    }
   };
 
   const getSeekRatioFromClientX = (clientX: number): number => {
@@ -1987,13 +2042,16 @@ export default function VideoPlayerModal({
   const seekToTime = useCallback(
     (rawTargetSec: number) => {
       const el = videoRef.current;
-      if (!el || durationSec <= 0) return;
-      const targetTime = Math.min(durationSec, Math.max(0, rawTargetSec));
+      const liveDur =
+        el && Number.isFinite(el.duration) && el.duration > 0 ? el.duration : durationSec;
+      if (!el || liveDur <= 0) return;
+      const targetTime = Math.min(liveDur, Math.max(0, rawTargetSec));
       const targetSegUrl = resolveExactSegmentUrl(targetTime);
       abortLowPriorityPrefetches(targetSegUrl ?? undefined);
       if (hlsRef.current && selectedLevel === -1 && qualityLabels.length > 1) {
         hlsRef.current.nextLoadLevel = 0;
       }
+      pendingSeekTargetRef.current = { sec: targetTime, at: performance.now() };
       el.currentTime = targetTime;
       setCurrentTimeSec(targetTime);
     },
@@ -2003,7 +2061,7 @@ export default function VideoPlayerModal({
   const spriteTotalFrames = spriteGrid.cols * spriteGrid.rows;
   const seekHoverFrameIdx =
     hoverSeekRatio !== null
-      ? Math.min(spriteTotalFrames - 1, Math.max(0, Math.round(hoverSeekRatio * spriteTotalFrames)))
+      ? Math.min(spriteTotalFrames - 1, Math.max(0, Math.floor(hoverSeekRatio * spriteTotalFrames)))
       : 0;
   const seekHoverCol = seekHoverFrameIdx % spriteGrid.cols;
   const seekHoverRow = Math.floor(seekHoverFrameIdx / spriteGrid.cols);
@@ -2514,6 +2572,9 @@ export default function VideoPlayerModal({
                   if (performance.now() - lastTouchEndAtRef.current < 450) return;
                   if (!isMiniMode) handleToggleFullscreen();
                 }}
+                onLoadedMetadata={(e) => syncDurationFromEl(e.currentTarget)}
+                onDurationChange={(e) => syncDurationFromEl(e.currentTarget)}
+                onSeeked={handleSeeked}
                 onTimeUpdate={handleTimeUpdate}
                 onEnded={handleEnded}
                 className="ios-no-callout h-full w-full cursor-pointer select-none object-contain"
