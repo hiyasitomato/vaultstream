@@ -455,6 +455,11 @@ export default function VaultStreamApp() {
   const [startTimeOverride, setStartTimeOverride] = useState<number | null>(null);
   const [startTimeNonce, setStartTimeNonce] = useState<number>(0);
   const [activeManga, setActiveManga] = useState<VaultVideoItem | null>(null);
+  const [mangaOpenNonce, setMangaOpenNonce] = useState<number>(0);
+  const openManga = useCallback((mangaItem: VaultVideoItem) => {
+    setActiveManga(mangaItem);
+    setMangaOpenNonce((n) => n + 1);
+  }, []);
   const [mangaSplitMode, setMangaSplitMode] = useState<boolean>(true);
   const [queueToast, setQueueToast] = useState<string | null>(null);
   const [editingTagsVideo, setEditingTagsVideo] = useState<VaultVideoItem | null>(null);
@@ -498,7 +503,7 @@ export default function VaultStreamApp() {
     (video: VaultVideoItem, startTimeSec?: number) => {
       // Manga opens in its dedicated reader WITHOUT stopping any playing video!
       if (video.kind === "manga") {
-        setActiveManga(video);
+        openManga(video);
         return;
       }
       if (typeof startTimeSec === "number" && Number.isFinite(startTimeSec)) {
@@ -522,16 +527,16 @@ export default function VaultStreamApp() {
         return next;
       });
     },
-    []
+    [openManga]
   );
 
   const handleOpenCrossMediaSet = useCallback(
     (mangaItem: VaultVideoItem, videoItem: VaultVideoItem) => {
       setMangaSplitMode(true);
-      setActiveManga(mangaItem);
+      openManga(mangaItem);
       handlePlayVideo(videoItem);
     },
-    [handlePlayVideo]
+    [handlePlayVideo, openManga]
   );
 
   const handleSelectQueueIndex = useCallback(
@@ -540,12 +545,12 @@ export default function VaultStreamApp() {
       setQueueIndex(idx);
       const target = queue[idx];
       if (target?.kind === "manga") {
-        setActiveManga(target);
+        openManga(target);
       } else if (target) {
         setActiveManga(null);
       }
     },
-    [queue]
+    [queue, openManga]
   );
 
   const handleAddToQueue = useCallback(
@@ -559,14 +564,14 @@ export default function VaultStreamApp() {
         if (prev.length === 0) {
           setQueueIndex(0);
           if (video.kind === "manga") {
-            setActiveManga(video);
+            openManga(video);
           }
         }
         showQueueToast(`キューに追加しました（計 ${next.length} 件）`);
         return next;
       });
     },
-    [showQueueToast]
+    [showQueueToast, openManga]
   );
 
   const handlePlayAllFiltered = useCallback(
@@ -576,11 +581,11 @@ export default function VaultStreamApp() {
       setQueue(items);
       setQueueIndex(0);
       if (items[0].kind === "manga") {
-        setActiveManga(items[0]);
+        openManga(items[0]);
       }
       showQueueToast(`${items.length} 件をキューで連続再生します`);
     },
-    [showQueueToast]
+    [showQueueToast, openManga]
   );
 
   const handleBulkAddToQueue = useCallback(() => {
@@ -2870,8 +2875,8 @@ export default function VaultStreamApp() {
     progressMap,
   ]);
 
-  const { seriesVideos, relatedVideos } = useMemo(() => {
-    if (!activeVideo) return { seriesVideos: [], relatedVideos: [] };
+  const { seriesVideos, nextSeriesVideo, relatedVideos } = useMemo(() => {
+    if (!activeVideo) return { seriesVideos: [], nextSeriesVideo: null, relatedVideos: [] };
     return findSeriesAndRelatedVideos(
       activeVideo,
       videos,
@@ -5152,6 +5157,7 @@ export default function VaultStreamApp() {
           thumbVersions={thumbVersions}
           isFavorite={Boolean(userMetaMap[activeVideo.id]?.favorite)}
           seriesVideos={seriesVideos}
+          nextSeriesVideo={nextSeriesVideo}
           relatedVideos={relatedVideos}
           queue={queue}
           queueIndex={queueIndex}
@@ -5189,12 +5195,13 @@ export default function VaultStreamApp() {
           linkedVideos={crossMedia.linkedById[activeManga.id] ?? []}
           seriesManga={seriesManga}
           relatedWorks={relatedMangaWorks}
-          onSelectManga={(m) => setActiveManga(m)}
+          onSelectManga={openManga}
           queue={queue}
           queueIndex={queueIndex}
           onSelectQueueIndex={handleSelectQueueIndex}
           onRemoveFromQueue={handleRemoveFromQueue}
           onClearQueue={handleClearQueue}
+          openNonce={mangaOpenNonce}
           accessToken={accessToken}
           masterKey={masterKey}
           isFavorite={Boolean(userMetaMap[activeManga.id]?.favorite)}

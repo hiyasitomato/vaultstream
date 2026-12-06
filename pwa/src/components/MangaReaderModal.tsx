@@ -54,6 +54,7 @@ interface MangaReaderModalProps {
   onSelectQueueIndex?: (idx: number) => void;
   onRemoveFromQueue?: (idx: number) => void;
   onClearQueue?: () => void;
+  openNonce?: number;
   accessToken: string;
   masterKey: CryptoKey | null;
   isFavorite: boolean;
@@ -246,6 +247,7 @@ export default function MangaReaderModal({
   onSelectQueueIndex,
   onRemoveFromQueue,
   onClearQueue,
+  openNonce = 0,
   accessToken,
   masterKey,
   isFavorite,
@@ -313,7 +315,7 @@ export default function MangaReaderModal({
     setPullHint("idle");
     setSeriesPickerOpen(false);
     setQueuePickerOpen(false);
-  }, [manga.id]);
+  }, [manga.id, openNonce]);
 
   const currentQueueIdx = useMemo(
     () => queue.findIndex((q) => q.id === manga.id),
@@ -368,8 +370,26 @@ export default function MangaReaderModal({
       .slice(0, 60);
   }, [allVideos, videoPickerQuery]);
 
-  // Loaded page URLs map (pageIndex -> objectURL) + full-manga background cache progress
-  const [pageUrls, setPageUrls] = useState<Record<number, string>>({});
+  // Loaded page URLs map scoped by manga.id (zero 1-frame flash of previous manga when switching!)
+  const [pageUrlsState, setPageUrlsState] = useState<{
+    mangaId: string;
+    urls: Record<number, string>;
+  }>({ mangaId: manga.id, urls: {} });
+  const pageUrls = useMemo(
+    () => (pageUrlsState.mangaId === manga.id ? pageUrlsState.urls : {}),
+    [pageUrlsState, manga.id]
+  );
+  const setPageUrls = useCallback(
+    (updater: Record<number, string> | ((prev: Record<number, string>) => Record<number, string>)) => {
+      setPageUrlsState((cur) => {
+        const base = cur.mangaId === manga.id ? cur.urls : {};
+        const next = typeof updater === "function" ? updater(base) : updater;
+        if (cur.mangaId === manga.id && next === cur.urls) return cur;
+        return { mangaId: manga.id, urls: next };
+      });
+    },
+    [manga.id]
+  );
   const [loadingCurrent, setLoadingCurrent] = useState(true);
   const [cachedCount, setCachedCount] = useState(0);
 
@@ -384,7 +404,7 @@ export default function MangaReaderModal({
   const verticalScrollRef = useRef<HTMLDivElement | null>(null);
   const scrubBarRef = useRef<HTMLDivElement | null>(null);
   const isDraggingScrubRef = useRef(false);
-  const touchStartXRef = useRef<number | null>(null);
+  const suppressTapUntilRef = useRef<number>(0);
   const onProgressUpdatedRef = useRef(onProgressUpdated);
   const onAuthExpiredRef = useRef(onAuthExpired);
 
@@ -401,21 +421,26 @@ export default function MangaReaderModal({
     if (lastMangaIdRef.current === manga.id) return;
     lastMangaIdRef.current = manga.id;
     setPageIdx(computeStartIdx(initialProgressRef.current));
-    setPageUrls({});
+    setPageUrlsState({ mangaId: manga.id, urls: {} });
+    setLoadingCurrent(true);
     setAutoSlide(false);
     setHoverScrub(null);
     setIsDraggingScrub(false);
     isDraggingScrubRef.current = false;
+    if (verticalScrollRef.current) {
+      verticalScrollRef.current.scrollTop = 0;
+    }
   }, [manga.id, computeStartIdx]);
 
+  const safePageIdx = totalPages > 0 ? Math.min(totalPages - 1, Math.max(0, pageIdx)) : 0;
   const stepSize = spreadMode === "double" && readingMode !== "vertical" ? 2 : 1;
 
-  // Save reading progress whenever page changes
+  // Save reading progress whenever page changes (guarded against stale pageIdx on manga switch!)
   useEffect(() => {
-    if (totalPages <= 0) return;
-    const saved = saveVideoProgress(manga.id, pageIdx + 1, totalPages, pageIdx === 0);
+    if (totalPages <= 0 || lastMangaIdRef.current !== manga.id) return;
+    const saved = saveVideoProgress(manga.id, safePageIdx + 1, totalPages, safePageIdx === 0);
     onProgressUpdatedRef.current(manga.id, saved);
-  }, [manga.id, pageIdx, totalPages]);
+  }, [manga.id, safePageIdx, totalPages]);
 
   // High-priority immediate loader for current page (+ spread & next 4 pages)
   useEffect(() => {
@@ -599,9 +624,9 @@ export default function MangaReaderModal({
 
   const currentPageReady = Boolean(pageUrls[pageIdx]) && !loadingCurrent;
 
-  // Auto-Slide timer (zero 20Hz React re-renders: single setTimeout + CSS compositor animation!)
+  // Auto-Slide timer (paused when minimized to Home!)
   useEffect(() => {
-    if (!autoSlide || totalPages === 0) {
+    if (!autoSlide || minimized || totalPages === 0) {
       return;
     }
 
@@ -614,7 +639,11 @@ export default function MangaReaderModal({
         const atBottom =
           scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 4;
         if (atBottom) {
-          if (loopSlide) {
+          if (nextQueueItem && onSelectQueueIndex && nextQueueTargetIdx >= 0) {
+            onSelectQueueIndex(nextQueueTargetIdx);
+          } else if (nextManga && onSelectManga) {
+            onSelectManga(nextManga);
+          } else if (loopSlide) {
             scroller.scrollTo({ top: 0 });
           } else {
             setAutoSlide(false);
@@ -635,10 +664,26 @@ export default function MangaReaderModal({
     }, totalMs);
 
     return () => clearTimeout(timer);
-  }, [autoSlide, slideSec, loopSlide, readingMode, currentPageReady, pageIdx, totalPages, goNext]);
+  }, [
+    autoSlide,
+    minimized,
+    slideSec,
+    loopSlide,
+    readingMode,
+    currentPageReady,
+    pageIdx,
+    totalPages,
+    goNext,
+    nextQueueItem,
+    nextQueueTargetIdx,
+    onSelectQueueIndex,
+    nextManga,
+    onSelectManga,
+  ]);
 
-  // Keyboard navigation
+  // Keyboard navigation (disabled when minimized to Home so Home shortcuts never flip hidden manga!)
   useEffect(() => {
+    if (minimized) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
@@ -652,9 +697,11 @@ export default function MangaReaderModal({
           setSeriesPickerOpen(false);
           return;
         }
-        if (!minimized) {
-          setMinimized(true);
+        if (queuePickerOpen) {
+          setQueuePickerOpen(false);
+          return;
         }
+        setMinimized(true);
         return;
       }
       if (e.key === " ") {
@@ -675,7 +722,7 @@ export default function MangaReaderModal({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [readingMode, goNext, goPrev, minimized, videoPickerOpen, seriesPickerOpen]);
+  }, [readingMode, goNext, goPrev, minimized, videoPickerOpen, seriesPickerOpen, queuePickerOpen]);
 
   const hoverIdx = hoverScrub?.idx ?? null;
   const hoverPreviewUrl = hoverIdx !== null ? pageUrls[hoverIdx] : undefined;
@@ -721,6 +768,7 @@ export default function MangaReaderModal({
   };
 
   const handleTapZone = (clientX: number, rect: DOMRect) => {
+    if (performance.now() < suppressTapUntilRef.current) return;
     const ratio = (clientX - rect.left) / Math.max(1, rect.width);
     if (ratio < 0.25) {
       // Left 25% edge
@@ -740,8 +788,8 @@ export default function MangaReaderModal({
     setPageIdx(idx);
   }, []);
 
-  const primaryUrl = pageUrls[pageIdx];
-  const secondaryIdx = spreadMode === "double" && pageIdx + 1 < totalPages ? pageIdx + 1 : null;
+  const primaryUrl = pageUrls[safePageIdx];
+  const secondaryIdx = spreadMode === "double" && safePageIdx + 1 < totalPages ? safePageIdx + 1 : null;
   const secondaryUrl = secondaryIdx !== null ? pageUrls[secondaryIdx] : null;
 
   const canSaveCoverThumb = Boolean(
@@ -969,6 +1017,7 @@ export default function MangaReaderModal({
       const vy = dy / dt;
 
       if (g.axis === "y") {
+        suppressTapUntilRef.current = performance.now() + 450;
         resetTransform();
         if (dy > 95 || (dy > 45 && vy > 0.45)) {
           setMinimized(true);
@@ -977,6 +1026,7 @@ export default function MangaReaderModal({
       }
 
       if (readingMode !== "vertical" && Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy)) {
+        suppressTapUntilRef.current = performance.now() + 450;
         if (dx > 0) {
           if (readingMode === "rtl") goNext();
           else goPrev();

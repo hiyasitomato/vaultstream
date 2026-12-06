@@ -88,6 +88,7 @@ interface VideoPlayerModalProps {
   thumbVersions: Record<string, number>;
   isFavorite: boolean;
   seriesVideos?: VaultVideoItem[];
+  nextSeriesVideo?: VaultVideoItem | null;
   relatedVideos: VaultVideoItem[];
   queue: VaultVideoItem[];
   queueIndex: number;
@@ -241,6 +242,7 @@ export default function VideoPlayerModal({
   thumbVersions,
   isFavorite,
   seriesVideos = [],
+  nextSeriesVideo = null,
   relatedVideos,
   queue,
   queueIndex,
@@ -2034,6 +2036,10 @@ export default function VideoPlayerModal({
   const handleEnded = () => {
     if (hasNext) {
       onSelectQueueIndex(queueIndex + 1);
+      return;
+    }
+    if (nextSeriesVideo) {
+      onSelectVideo(nextSeriesVideo);
     }
   };
 
@@ -3732,21 +3738,15 @@ export default function VideoPlayerModal({
                     ) : null;
                   })()}
 
-                  {/* Mobile / iPad Portrait Series-or-Related Recommendation Strip */}
-                  {(seriesVideos.length > 0 || relatedVideos.length > 0) && (
-                    <div className="rounded-2xl border border-zinc-800/80 bg-zinc-950/60 p-3 lg:hidden">
+                  {/* Mobile / iPad Portrait Series + Related Recommendation Strips */}
+                  {seriesVideos.length > 0 && (
+                    <div className="rounded-2xl border border-rose-500/25 bg-zinc-950/60 p-3 lg:hidden">
                       <div className="mb-2.5 flex items-center justify-between gap-2">
                         <h3 className="inline-flex items-center gap-1.5 text-xs font-bold text-white">
-                          {seriesVideos.length > 0 ? (
-                            <>
-                              <Sparkles className="h-3.5 w-3.5 text-rose-400" />
-                              <span className="text-rose-200">
-                                このシリーズ（他 {seriesVideos.length} 本）
-                              </span>
-                            </>
-                          ) : (
-                            <span>関連するおすすめ</span>
-                          )}
+                          <Sparkles className="h-3.5 w-3.5 text-rose-400" />
+                          <span className="text-rose-200">
+                            このシリーズ（他 {seriesVideos.length} 本）
+                          </span>
                         </h3>
                         {seriesVideos.length > 1 && (
                           <button
@@ -3764,16 +3764,111 @@ export default function VideoPlayerModal({
                         )}
                       </div>
                       <div className="flex gap-2.5 overflow-x-auto pb-1">
-                        {(seriesVideos.length > 0 ? seriesVideos : relatedVideos).map((item) => {
+                        {seriesVideos.map((item) => {
+                          const itemGenres = getContentGenresOnly(videoGenresMap[item.id] ?? []);
+                          const isNextEp = nextSeriesVideo?.id === item.id;
+                          return (
+                            <div
+                              key={`mob-series-${item.id}`}
+                              className={`flex w-56 shrink-0 flex-col gap-1.5 rounded-xl border p-2 transition ${
+                                isNextEp
+                                  ? "border-amber-400/50 bg-amber-500/[0.08]"
+                                  : "border-rose-500/30 bg-rose-500/[0.06]"
+                              }`}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => onSelectVideo(item)}
+                                className="flex items-center gap-2 text-left"
+                              >
+                                <SmallThumb
+                                  video={item}
+                                  accessToken={accessToken}
+                                  masterKey={masterKey}
+                                  thumbVersion={thumbVersions[item.id] ?? 0}
+                                />
+                                <div className="min-w-0 flex-1">
+                                  <span
+                                    className={`mb-0.5 inline-block rounded px-1.5 py-0.5 text-[9px] font-bold ${
+                                      isNextEp
+                                        ? "bg-amber-400/25 text-amber-200"
+                                        : "bg-rose-500/20 text-rose-200"
+                                    }`}
+                                  >
+                                    {isNextEp ? "次の話" : "シリーズ"}
+                                  </span>
+                                  <p className="line-clamp-2 text-[11px] font-semibold leading-snug text-zinc-100">
+                                    {item.title}
+                                  </p>
+                                  {item.duration > 0 && (
+                                    <p className="mt-0.5 font-mono text-[10px] text-zinc-400">
+                                      {formatDuration(item.duration)}
+                                    </p>
+                                  )}
+                                </div>
+                              </button>
+                              <div className="flex flex-wrap items-center justify-between gap-1">
+                                <div className="flex flex-wrap items-center gap-1">
+                                  {itemGenres.slice(0, 2).map((g) => (
+                                    <span
+                                      key={g}
+                                      className={`rounded border px-1 py-0.5 text-[9px] font-medium ${getGenreStyle(
+                                        g,
+                                        customGenres
+                                      )}`}
+                                    >
+                                      {g}
+                                    </span>
+                                  ))}
+                                </div>
+                                <div className="flex shrink-0 items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => onEditTags(item)}
+                                    className="inline-flex items-center gap-0.5 rounded-md border border-zinc-700/80 bg-zinc-950/80 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300 hover:border-rose-500/50 hover:text-white"
+                                  >
+                                    <Tag className="h-2.5 w-2.5" />
+                                    <span>ジャンル</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => onToggleFavorite(item.id)}
+                                    className={`flex h-5 w-5 items-center justify-center rounded-md border transition ${
+                                      userMetaMap[item.id]?.favorite
+                                        ? "border-rose-500/50 bg-rose-500/20 text-rose-400"
+                                        : "border-zinc-700/80 bg-zinc-950/80 text-zinc-400 hover:text-rose-300"
+                                    }`}
+                                    aria-label="お気に入り"
+                                  >
+                                    <Heart
+                                      className={`h-2.5 w-2.5 ${
+                                        userMetaMap[item.id]?.favorite ? "fill-current" : ""
+                                      }`}
+                                    />
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {relatedVideos.length > 0 && (
+                    <div className="rounded-2xl border border-zinc-800/80 bg-zinc-950/60 p-3 lg:hidden">
+                      <div className="mb-2.5 flex items-center justify-between gap-2">
+                        <h3 className="inline-flex items-center gap-1.5 text-xs font-bold text-zinc-200">
+                          <span>次のおすすめ（関連動画）</span>
+                        </h3>
+                      </div>
+                      <div className="flex gap-2.5 overflow-x-auto pb-1">
+                        {relatedVideos.map((item) => {
                           const itemGenres = getContentGenresOnly(videoGenresMap[item.id] ?? []);
                           return (
                             <div
-                              key={`mob-rec-${item.id}`}
-                              className={`flex w-56 shrink-0 flex-col gap-1.5 rounded-xl border p-2 transition ${
-                                seriesVideos.length > 0
-                                  ? "border-rose-500/30 bg-rose-500/[0.06]"
-                                  : "border-zinc-800/70 bg-zinc-900/50"
-                              }`}
+                              key={`mob-rel-${item.id}`}
+                              className="flex w-56 shrink-0 flex-col gap-1.5 rounded-xl border border-zinc-800/70 bg-zinc-900/50 p-2 transition"
                             >
                               <button
                                 type="button"
@@ -4046,10 +4141,15 @@ export default function VideoPlayerModal({
                   <div className="space-y-2">
                     {seriesVideos.map((sv) => {
                       const inQ = queueIdSet.has(sv.id);
+                      const isNextEp = nextSeriesVideo?.id === sv.id;
                       return (
                         <div
                           key={`series-${sv.id}`}
-                          className="rounded-xl border border-rose-500/30 bg-rose-500/[0.06] p-2 transition hover:border-rose-400/50 hover:bg-rose-500/[0.12]"
+                          className={`rounded-xl border p-2 transition ${
+                            isNextEp
+                              ? "border-amber-400/50 bg-amber-500/[0.08] hover:border-amber-300/70 hover:bg-amber-500/[0.14]"
+                              : "border-rose-500/30 bg-rose-500/[0.06] hover:border-rose-400/50 hover:bg-rose-500/[0.12]"
+                          }`}
                         >
                           <button
                             type="button"
@@ -4063,8 +4163,14 @@ export default function VideoPlayerModal({
                               thumbVersion={thumbVersions[sv.id] ?? 0}
                             />
                             <div className="min-w-0 flex-1">
-                              <span className="mb-1 inline-block rounded bg-rose-500/20 px-1.5 py-0.5 text-[9px] font-bold text-rose-200">
-                                シリーズ
+                              <span
+                                className={`mb-1 inline-block rounded px-1.5 py-0.5 text-[9px] font-bold ${
+                                  isNextEp
+                                    ? "bg-amber-400/25 text-amber-200"
+                                    : "bg-rose-500/20 text-rose-200"
+                                }`}
+                              >
+                                {isNextEp ? "次の話" : "シリーズ"}
                               </span>
                               <p className="line-clamp-2 text-xs font-semibold leading-snug text-zinc-100">
                                 {sv.title}

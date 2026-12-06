@@ -14,6 +14,7 @@ export interface CrossMediaIndex {
 
 export interface SeriesAndRelatedResult {
   seriesVideos: VaultVideoItem[];
+  nextSeriesVideo: VaultVideoItem | null;
   relatedVideos: VaultVideoItem[];
 }
 
@@ -30,8 +31,98 @@ function toHiragana(input: string): string {
   return out;
 }
 
+const GENERIC_BADGE_SET = new Set([
+  "無修正",
+  "無修整",
+  "修正版",
+  "完全版",
+  "高画質",
+  "hd",
+  "fhd",
+  "4k",
+  "1080p",
+  "720p",
+  "480p",
+  "ova",
+  "oav",
+  "アニメ",
+  "漫画",
+  "コミック",
+  "新作",
+  "限定版",
+  "総集編",
+  "dl版",
+  "特典",
+  "先行",
+]);
+
 const GENERIC_NOISE_RE =
-  /(the\s*animation|ova|oav|vol\.?\s*\d+|第\s*\d+\s*[話巻部章弾幕回]|#\d+|\b\d+話|\bep\.?\s*\d+|前編|後編|上巻|中巻|下巻|総集編|完全版|無修正|無修整|修正版|特別版|ディレクターズカット|hd|fhd|4k|1080p|720p|480p|libplacebo|anime|comic|manga|アニメ|コミック|漫画|同人誌)/gi;
+  /(the\s*animation|ova|oav|oad|vol\.?\s*\d+|第\s*[0-9一二三四五六七八九十百]+\s*[話巻部章弾幕回]|#\d+|\b\d+\s*[話巻]|\bep\.?\s*\d+|episode\s*\d+|part\.?\s*\d+|season\s*\d+|\d+期|前編|中編|後編|上巻|中巻|下巻|完結編|特別編|番外編|総集編|冒頭話|プレビュー版|限定版|完全版|無修正|無修整|修正版|特別版|ディレクターズカット|[一二三四五六七八九十]人目|hd|fhd|4k|1080p|720p|480p|libplacebo|anime|comic|manga|アニメ|コミック|漫画|同人誌)/gi;
+
+const SERIES_SPLIT_RE =
+  /(?:the\s*animation|ova|oav|oad|vol\.?\s*\d+|第\s*[0-9一二三四五六七八九十百]+\s*[話巻部章弾幕回]|#\d+|\b\d+\s*[話巻]|\bep\.?\s*\d+|episode\s*\d+|part\.?\s*\d+|season\s*\d+|\d+期|前編|中編|後編|上巻|中巻|下巻|完結編|特別編|番外編|総集編|冒頭話|プレビュー版|限定版|[一二三四五六七八九十]人目|[\s\-・_]+(?:i{1,3}|iv|vi{0,3}|v|ix|x)\b|\s*[〜～「『─―])/i;
+
+function romanToInt(raw: string): number | null {
+  const s = raw.toUpperCase().trim();
+  const table: Record<string, number> = {
+    I: 1,
+    II: 2,
+    III: 3,
+    IV: 4,
+    V: 5,
+    VI: 6,
+    VII: 7,
+    VIII: 8,
+    IX: 9,
+    X: 10,
+    XI: 11,
+    XII: 12,
+  };
+  return table[s] ?? null;
+}
+
+function kanjiNumToInt(raw: string): number | null {
+  const map: Record<string, number> = {
+    零: 0,
+    〇: 0,
+    一: 1,
+    壱: 1,
+    二: 2,
+    弐: 2,
+    三: 3,
+    参: 3,
+    四: 4,
+    五: 5,
+    六: 6,
+    七: 7,
+    八: 8,
+    九: 9,
+    十: 10,
+  };
+  if (raw in map) return map[raw];
+  if (raw.startsWith("十") && raw.length === 2 && raw[1] in map) {
+    return 10 + map[raw[1]];
+  }
+  return null;
+}
+
+export function extractSeriesBaseTitle(title: string): string {
+  let s = title.normalize("NFKC").toLowerCase();
+  s = s.replace(/\.(mp4|mkv|webm|mov|avi|m4v|ts|libplacebo)+$/gi, "");
+  // Strip bracketed author/quality metadata
+  s = s.replace(/\[[^\]]*\]|\([^)]*\)|【[^】]*】|（[^）]*）/g, " ").trim();
+  // Cut at episode marker / subtitle delimiter (when at least 2 chars precede it)
+  const splitMatch = SERIES_SPLIT_RE.exec(s);
+  if (splitMatch && splitMatch.index >= 2) {
+    s = s.slice(0, splitMatch.index);
+  }
+  // Strip trailing standalone digits or Roman numerals
+  s = s.replace(/(?:[\s\-_・]+|\b)(?:i{1,3}|iv|vi{0,3}|v|ix|x|\d+)\s*$/gi, "");
+  s = s.replace(GENERIC_NOISE_RE, " ");
+  s = toHiragana(s);
+  s = s.replace(/[\s\d_\-・〜～!！?？♥♡★☆♪♫.,、。:：;；/／\\~`'"＋+=＝「」『』─―]+/g, "");
+  return s;
+}
 
 export function normalizeCrossMediaTitle(title: string): string {
   let s = title.normalize("NFKC").toLowerCase();
@@ -41,10 +132,113 @@ export function normalizeCrossMediaTitle(title: string): string {
   s = s.replace(/\[[^\]]*\]|\([^)]*\)|【[^】]*】|（[^）]*）/g, " ");
   // Strip generic anime/manga release words so unrelated titles never match on boilerplate
   s = s.replace(GENERIC_NOISE_RE, " ");
+  // Strip trailing Roman numerals so "作品I" and "作品II" match cleanly
+  s = s.replace(/(?:[\s\-_・]+|\b)(?:i{1,3}|iv|vi{0,3}|v|ix|x)\s*$/gi, " ");
   s = toHiragana(s);
   // Strip spaces, digits, and punctuation
-  s = s.replace(/[\s\d_\-・〜～!！?？♥♡★☆♪♫.,、。:：;；/／\\~`'"＋+=＝「」『』]+/g, "");
+  s = s.replace(/[\s\d_\-・〜～!！?？♥♡★☆♪♫.,、。:：;；/／\\~`'"＋+=＝「」『』─―]+/g, "");
   return s;
+}
+
+export function extractEpisodeOrderKey(title: string): number {
+  const s = title.normalize("NFKC").replace(/\.(mp4|mkv|webm|mov|avi|m4v|ts|libplacebo)+$/gi, "");
+  const clean = s.replace(/\[[^\]]*\]|\([^)]*\)|【[^】]*】|（[^）]*）/g, " ");
+
+  if (/冒頭話|プロローグ|序章|第\s*0\s*[話巻]/.test(clean)) return 0;
+  if (/総集編|特別編|番外編|外伝/.test(clean)) return 999;
+
+  // Explicit numeric markers: 第2話, Vol.3, Ep.4, #5, 2話, 3巻, Part 2
+  const explicitNum = clean.match(
+    /(?:第\s*(\d+)\s*[話巻部章弾幕回]|(?:vol|ep|episode|part|ova|oav)\.?\s*(\d+)|#(\d+)|(\d+)\s*[話巻回])/i
+  );
+  if (explicitNum) {
+    const numStr = explicitNum[1] || explicitNum[2] || explicitNum[3] || explicitNum[4];
+    const parsed = Number.parseInt(numStr, 10);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+
+  // Kanji episode/volume markers: 第一話, 二人目
+  const kanjiMatch = clean.match(/(?:第\s*([零〇一壱二弐三参四五六七八九十]{1,2})\s*[話巻部章弾幕回]|([一二三四五六七八九十])人目)/);
+  if (kanjiMatch) {
+    const val = kanjiNumToInt(kanjiMatch[1] || kanjiMatch[2]);
+    if (val !== null) return val;
+  }
+
+  // 前編/中編/後編, 上巻/中巻/下巻, 完結編
+  if (/前編|上巻/.test(clean)) return 1;
+  if (/中編|中巻/.test(clean)) return 2;
+  if (/後編|下巻/.test(clean)) return 3;
+  if (/完結編/.test(clean)) return 4;
+
+  // Roman numerals near end or before subtitle: "作品IV", "作品 III プレビュー"
+  const romanMatch = clean.match(/(?:^|[\s\-_・]|[^\x00-\x7F])(XII|XI|IX|VIII|VII|VI|IV|III|II|V|I|X)(?:\s|$|[〜～「『(（プレビュー限定])/);
+  if (romanMatch) {
+    const val = romanToInt(romanMatch[1]);
+    if (val !== null) return val;
+  }
+
+  // Trailing number at end or before subtitle: "他人になるクスリ6", "タイトル 2 ～サブ～"
+  const trailingNum = clean.match(/(?:^|[\s\-_・]|[^\d\s])(\d{1,3})(?:\s*$|\s+[〜～「『─―])/);
+  if (trailingNum) {
+    const parsed = Number.parseInt(trailingNum[1], 10);
+    if (Number.isFinite(parsed) && parsed < 1900) return parsed;
+  }
+
+  return 500;
+}
+
+export function compareSeriesOrder(a: VaultVideoItem, b: VaultVideoItem): number {
+  const orderA = extractEpisodeOrderKey(a.title);
+  const orderB = extractEpisodeOrderKey(b.title);
+  if (orderA !== orderB) return orderA - orderB;
+  return naturalTitleCompare(a.title, b.title);
+}
+
+function getCleanSeriesBadge(title: string): string | null {
+  const raw = extractSeriesBadge(title.normalize("NFKC"));
+  if (!raw) return null;
+  const lower = raw.trim().toLowerCase();
+  if (lower.length < 3 || GENERIC_BADGE_SET.has(lower)) return null;
+  return lower;
+}
+
+function isSameSeriesCandidate(
+  active: VaultVideoItem,
+  cand: VaultVideoItem,
+  baseActive: string,
+  normActive: string,
+  badgeActive: string | null
+): boolean {
+  const baseCand = extractSeriesBaseTitle(cand.title);
+  const normCand = normalizeCrossMediaTitle(cand.title);
+  const badgeCand = getCleanSeriesBadge(cand.title);
+
+  if (badgeActive && badgeCand && badgeActive === badgeCand) {
+    return true;
+  }
+  if (baseActive.length >= 2 && baseActive === baseCand) {
+    return true;
+  }
+  if (normActive.length >= 2 && normActive === normCand) {
+    return true;
+  }
+  // Prefix/substring match on base titles (handles subtitle or OVA suffix variance)
+  if (baseActive.length >= 4 && baseCand.length >= 4) {
+    const shorter = baseActive.length <= baseCand.length ? baseActive : baseCand;
+    const longer = baseActive.length <= baseCand.length ? baseCand : baseActive;
+    if (longer.startsWith(shorter)) {
+      return true;
+    }
+    if (computeCrossMediaScore(baseActive, baseCand) >= 78) {
+      return true;
+    }
+  }
+  if (normActive.length >= 4 && normCand.length >= 4) {
+    if (computeCrossMediaScore(normActive, normCand) >= 82) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function longestCommonSubstringLen(a: string, b: string): number {
@@ -139,7 +333,7 @@ export function buildCrossMediaIndex(items: VaultVideoItem[]): CrossMediaIndex {
       const maxScore = matchedVideos[0].score;
       const topVideos = matchedVideos
         .map((m) => m.video)
-        .sort((a, b) => naturalTitleCompare(a.title, b.title));
+        .sort(compareSeriesOrder);
       linkedById[manga.id] = topVideos;
       sets.push({
         manga,
@@ -218,36 +412,39 @@ export function findSeriesAndRelatedVideos(
     (v) => v.id !== activeVideo.id && v.kind !== "manga"
   );
   if (allVideos.length <= 1) {
-    return { seriesVideos: [], relatedVideos: [] };
+    return { seriesVideos: [], nextSeriesVideo: null, relatedVideos: [] };
   }
 
+  const baseActive = extractSeriesBaseTitle(activeVideo.title);
   const normActive = normalizeCrossMediaTitle(activeVideo.title);
-  const badgeActive = extractSeriesBadge(activeVideo.title);
+  const badgeActive = getCleanSeriesBadge(activeVideo.title);
 
   const seriesMatches: VaultVideoItem[] = [];
   const seriesIdSet = new Set<string>();
 
   for (const cand of videoCandidates) {
-    const normCand = normalizeCrossMediaTitle(cand.title);
-    const badgeCand = extractSeriesBadge(cand.title);
-    const sameBadge = Boolean(
-      badgeActive && badgeCand && badgeActive.length >= 3 && badgeActive === badgeCand
-    );
-    const exactShortSeries = Boolean(
-      normActive.length >= 2 && normActive === normCand
-    );
-    const titleScore =
-      normActive.length >= 3 && normCand.length >= 3
-        ? computeCrossMediaScore(normActive, normCand)
-        : 0;
-
-    if (sameBadge || exactShortSeries || titleScore >= 75) {
+    if (isSameSeriesCandidate(activeVideo, cand, baseActive, normActive, badgeActive)) {
       seriesMatches.push(cand);
       seriesIdSet.add(cand.id);
     }
   }
 
-  seriesMatches.sort((a, b) => naturalTitleCompare(a.title, b.title));
+  // Sort full series including activeVideo to determine exact chronological next episode!
+  const fullSeries = [activeVideo, ...seriesMatches].sort(compareSeriesOrder);
+  const activeSeriesIdx = fullSeries.findIndex((v) => v.id === activeVideo.id);
+  const nextSeriesVideo =
+    activeSeriesIdx >= 0 && activeSeriesIdx + 1 < fullSeries.length
+      ? fullSeries[activeSeriesIdx + 1]
+      : null;
+
+  // Order other series episodes so subsequent episodes (next ep first) appear before earlier ones
+  const orderedOtherSeries =
+    activeSeriesIdx >= 0
+      ? [
+          ...fullSeries.slice(activeSeriesIdx + 1),
+          ...fullSeries.slice(0, activeSeriesIdx),
+        ]
+      : seriesMatches.sort(compareSeriesOrder);
 
   // YouTube Watch-Page Up-Next ranking:
   // Combines studio/brand/creator affinity, multi-tag similarity, unwatched freshness, and favorite affinity.
@@ -307,7 +504,8 @@ export function findSeriesAndRelatedVideos(
     .map((entry) => entry.video);
 
   return {
-    seriesVideos: seriesMatches,
+    seriesVideos: orderedOtherSeries,
+    nextSeriesVideo,
     relatedVideos: scoredRelated,
   };
 }
@@ -351,29 +549,17 @@ export function findSeriesManga(
   );
   if (candidates.length === 0) return [activeManga];
 
+  const baseActive = extractSeriesBaseTitle(activeManga.title);
   const normActive = normalizeCrossMediaTitle(activeManga.title);
-  const badgeActive = extractSeriesBadge(activeManga.title);
+  const badgeActive = getCleanSeriesBadge(activeManga.title);
 
   const matches: VaultVideoItem[] = [activeManga];
   for (const cand of candidates) {
-    const normCand = normalizeCrossMediaTitle(cand.title);
-    const badgeCand = extractSeriesBadge(cand.title);
-    const sameBadge = Boolean(
-      badgeActive && badgeCand && badgeActive.length >= 3 && badgeActive === badgeCand
-    );
-    const exactShortSeries = Boolean(
-      normActive.length >= 2 && normActive === normCand
-    );
-    const titleScore =
-      normActive.length >= 3 && normCand.length >= 3
-        ? computeCrossMediaScore(normActive, normCand)
-        : 0;
-
-    if (sameBadge || exactShortSeries || titleScore >= 75) {
+    if (isSameSeriesCandidate(activeManga, cand, baseActive, normActive, badgeActive)) {
       matches.push(cand);
     }
   }
 
-  matches.sort((a, b) => naturalTitleCompare(a.title, b.title));
+  matches.sort(compareSeriesOrder);
   return matches;
 }
