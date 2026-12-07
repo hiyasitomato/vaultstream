@@ -33,6 +33,7 @@ import {
   driveFetchCachedThumbnailUrl,
   driveFetchMangaPageUrl,
   formatDuration,
+  getSyncCachedMangaPageUrl,
   getSyncCachedThumbnailUrl,
   hasMangaPageCached,
   prewarmVideoForInstantPlay,
@@ -169,8 +170,10 @@ const LazyVerticalMangaPage = memo(function LazyVerticalMangaPage({
   onAuthExpired: () => void;
 }) {
   const ref = useRef<HTMLDivElement | null>(null);
-  const [inView, setInView] = useState(false);
-  const [url, setUrl] = useState<string | null>(null);
+  const [url, setUrl] = useState<string | null>(() =>
+    getSyncCachedMangaPageUrl(fileId, encrypted)
+  );
+  const [inView, setInView] = useState(() => Boolean(url));
   const [retryNonce, setRetryNonce] = useState(0);
 
   useEffect(() => {
@@ -459,8 +462,15 @@ export default function MangaReaderModal({
     if (totalPages === 0 || readingMode === "vertical") return;
     let active = true;
 
-    const currentMissing = !pageUrls[pageIdx];
+    const curPage = pages[pageIdx];
+    const syncCurUrl = curPage
+      ? getSyncCachedMangaPageUrl(curPage.fileId, Boolean(manga.encrypted))
+      : null;
+    const currentMissing = !pageUrls[pageIdx] && !syncCurUrl;
     setLoadingCurrent(currentMissing);
+    if (syncCurUrl && pageUrls[pageIdx] !== syncCurUrl) {
+      setPageUrls((prev) => (prev[pageIdx] === syncCurUrl ? prev : { ...prev, [pageIdx]: syncCurUrl }));
+    }
 
     const priorityIndices: number[] = [pageIdx];
     if (pageIdx + 1 < totalPages) priorityIndices.push(pageIdx + 1);
@@ -840,9 +850,18 @@ export default function MangaReaderModal({
     setPageIdx(idx);
   }, []);
 
-  const primaryUrl = pageUrls[safePageIdx];
+  const isEncryptedManga = Boolean(manga.encrypted);
+  const primaryPageObj = pages[safePageIdx];
+  const primaryUrl =
+    pageUrls[safePageIdx] ??
+    (primaryPageObj ? getSyncCachedMangaPageUrl(primaryPageObj.fileId, isEncryptedManga) : null);
   const secondaryIdx = spreadMode === "double" && safePageIdx + 1 < totalPages ? safePageIdx + 1 : null;
-  const secondaryUrl = secondaryIdx !== null ? pageUrls[secondaryIdx] : null;
+  const secondaryPageObj = secondaryIdx !== null ? pages[secondaryIdx] : undefined;
+  const secondaryUrl =
+    secondaryIdx !== null
+      ? (pageUrls[secondaryIdx] ??
+        (secondaryPageObj ? getSyncCachedMangaPageUrl(secondaryPageObj.fileId, isEncryptedManga) : null))
+      : null;
 
   const canSaveCoverThumb = Boolean(
     manga.thumbnailFileId &&

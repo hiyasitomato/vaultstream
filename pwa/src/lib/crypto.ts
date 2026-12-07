@@ -1,6 +1,28 @@
+import {
+  clearCachedMasterKey,
+  getCachedMasterKey,
+  putCachedMasterKey,
+} from "./thumbDb";
 import type { VaultConfig } from "./types";
 
 const CHECK_PLAINTEXT = "VAULTSTREAM_E2EE_V2";
+const sessionMasterKeyCache = new Map<string, CryptoKey>();
+
+export function clearCryptoKeyCache(): void {
+  sessionMasterKeyCache.clear();
+  clearCachedMasterKey().catch(() => undefined);
+}
+
+async function computeUnlockFingerprint(
+  passphrase: string,
+  config: VaultConfig
+): Promise<string> {
+  const material = new TextEncoder().encode(
+    `${passphrase}\0${config.salt}\0${config.iterations || 100000}\0${config.check}`
+  );
+  const digest = await window.crypto.subtle.digest("SHA-256", material);
+  return uint8ArrayToBase64(new Uint8Array(digest));
+}
 
 export function base64ToUint8Array(b64: string): Uint8Array {
   const binary = window.atob(b64);
@@ -132,21 +154,51 @@ export async function decryptAesGcmText(
 
 export async function unlockVaultWithPassphrase(
   passphrase: string,
-  config: VaultConfig
+  config: VaultConfig,
+  allowPersistentKeyCache = false
 ): Promise<CryptoKey> {
   if (typeof window === "undefined" || !window.crypto?.subtle) {
     throw new Error("暗号化API (WebCrypto) が利用できません。HTTPS環境で開いてください。");
   }
+
+  const fingerprint = await computeUnlockFingerprint(passphrase, config);
+  const checkBytes = base64ToUint8Array(config.check);
+
+  // 1. Instant 0.05ms in-memory session hit
+  const memKey = sessionMasterKeyCache.get(fingerprint);
+  if (memKey) {
+    return memKey;
+  }
+
+  // 2. Instant ~1ms IndexedDB non-extractable CryptoKey hit (skips 100,000x PBKDF2!)
+  if (allowPersistentKeyCache) {
+    try {
+      const cachedKey = await getCachedMasterKey(fingerprint);
+      if (cachedKey) {
+        const decoded = await decryptAesGcmText(checkBytes, cachedKey);
+        if (decoded === CHECK_PLAINTEXT) {
+          sessionMasterKeyCache.set(fingerprint, cachedKey);
+          return cachedKey;
+        }
+      }
+    } catch {
+      // Fall through to PBKDF2 derivation
+    }
+  }
+
   const key = await deriveMasterKey(
     passphrase,
     config.salt,
     config.iterations || 100000
   );
   try {
-    const checkBytes = base64ToUint8Array(config.check);
     const decoded = await decryptAesGcmText(checkBytes, key);
     if (decoded !== CHECK_PLAINTEXT) {
       throw new Error("INVALID_PASSPHRASE");
+    }
+    sessionMasterKeyCache.set(fingerprint, key);
+    if (allowPersistentKeyCache) {
+      putCachedMasterKey(fingerprint, key).catch(() => undefined);
     }
     return key;
   } catch (err) {

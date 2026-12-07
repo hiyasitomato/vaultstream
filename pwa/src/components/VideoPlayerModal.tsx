@@ -1164,18 +1164,36 @@ export default function VideoPlayerModal({
     return () => clearTimeout(timer);
   }, [hasNext, queue, queueIndex, accessToken, masterKey]);
 
+  const findSegmentIndexAtTime = useCallback(
+    (tl: SegmentTimelineEntry[], targetSec: number): number => {
+      let lo = 0;
+      let hi = tl.length - 1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        const seg = tl[mid];
+        if (targetSec < seg.startSec) {
+          hi = mid - 1;
+        } else if (targetSec >= seg.endSec) {
+          lo = mid + 1;
+        } else {
+          return mid;
+        }
+      }
+      return Math.max(0, Math.min(tl.length - 1, lo));
+    },
+    []
+  );
+
   const resolveExactSegmentUrl = useCallback(
     (targetSec: number): string | null => {
       const tl = timelineRef.current;
       if (tl.length > 0) {
-        const hit =
-          tl.find((seg) => targetSec >= seg.startSec && targetSec < seg.endSec) ??
-          tl[tl.length - 1];
-        return hit?.url ?? null;
+        const idx = findSegmentIndexAtTime(tl, targetSec);
+        return tl[idx]?.url ?? null;
       }
       return getSegmentUrlForTime(video.manifest, durationSec, targetSec);
     },
-    [video.manifest, durationSec]
+    [video.manifest, durationSec, findSegmentIndexAtTime]
   );
 
   // Speculative seek-target segment prefetch when hovering over the seek bar (180ms intent)
@@ -1270,10 +1288,7 @@ export default function VideoPlayerModal({
 
       while (!cancelled) {
         const curPos = videoRef.current?.currentTime ?? 0;
-        const foundIdx = timeline.findIndex(
-          (s) => curPos >= s.startSec && curPos < s.endSec
-        );
-        const startIdx = Math.max(0, foundIdx);
+        const startIdx = findSegmentIndexAtTime(timeline, curPos);
         const lookAheadEnd = Math.min(timeline.length, startIdx + 20);
 
         const pendingUrls: string[] = [];

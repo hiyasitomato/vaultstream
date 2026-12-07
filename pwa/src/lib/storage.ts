@@ -525,3 +525,43 @@ export function setSavedFolderIdOverride(value: string): void {
     // Ignore storage write errors
   }
 }
+
+export interface DriveSyncStamps {
+  configModifiedTime?: string | null;
+  libraryIndexModifiedTime?: string | null;
+  syncModifiedTime?: string | null;
+}
+
+const SYNC_STAMPS_KEY_PREFIX = "vaultstream_sync_stamps_v1:";
+
+export function loadDriveSyncStamps(folderId: string): DriveSyncStamps {
+  if (typeof window === "undefined" || !folderId) return {};
+  try {
+    const raw = window.localStorage.getItem(`${SYNC_STAMPS_KEY_PREFIX}${folderId}`);
+    if (!raw) return {};
+    return JSON.parse(raw) as DriveSyncStamps;
+  } catch {
+    return {};
+  }
+}
+
+export function saveDriveSyncStamps(folderId: string, stamps: DriveSyncStamps): void {
+  if (typeof window === "undefined" || !folderId) return;
+  try {
+    window.localStorage.setItem(
+      `${SYNC_STAMPS_KEY_PREFIX}${folderId}`,
+      JSON.stringify(stamps)
+    );
+  } catch {
+    // Ignore storage write errors
+  }
+}
+
+export function clearDriveSyncStamps(folderId: string): void {
+  if (typeof window === "undefined" || !folderId) return;
+  try {
+    window.localStorage.removeItem(`${SYNC_STAMPS_KEY_PREFIX}${folderId}`);
+  } catch {
+    // Ignore
+  }
+}

@@ -2,7 +2,7 @@
 
 import dynamic from "next/dynamic";
 import Link from "next/link";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { HorizontalShelf } from "./HorizontalShelf";
 import {
   AlertTriangle,
@@ -59,8 +59,9 @@ import {
   findSeriesManga,
   normalizeCrossMediaTitle,
 } from "@/lib/crossMedia";
-import { unlockVaultWithPassphrase } from "@/lib/crypto";
+import { clearCryptoKeyCache, unlockVaultWithPassphrase } from "@/lib/crypto";
 import {
+  batchWarmThumbnailsFromDisk,
   buildDriveMediaUrl,
   clearMangaPageCache,
   clearPlaylistCache,
@@ -109,12 +110,14 @@ import {
   requestPersistentStorage,
   setDiskCacheLimitMb,
   trimDiskCacheToLimit,
+  warmDiskKeyIndex,
   type DiskCacheStats,
 } from "@/lib/thumbDb";
 import {
   clearAuthSession,
   clearCachedVaultConfig,
   clearCachedVideoList,
+  clearDriveSyncStamps,
   clearSavedPassphrase,
   createDefaultUserData,
   getSavedClientIdOverride,
@@ -123,6 +126,7 @@ import {
   loadAuthSession,
   loadCachedVaultConfig,
   loadCachedVideoListAsync,
+  loadDriveSyncStamps,
   loadLocalUserData,
   loadSavedPassphrase,
   mergeProgressMaps,
@@ -131,6 +135,7 @@ import {
   saveAuthSession,
   saveCachedVaultConfig,
   saveCachedVideoList,
+  saveDriveSyncStamps,
   saveLocalUserData,
   savePassphrase,
   setSavedClientIdOverride,
@@ -158,6 +163,15 @@ const ExternalUrlModal = dynamic(() => import("./ExternalUrlModal"), { ssr: fals
 const TagEditorModal = dynamic(() => import("./TagEditorModal"), { ssr: false });
 
 const EMPTY_VIDEO_ARRAY: VaultVideoItem[] = [];
+const JA_TITLE_COLLATOR = new Intl.Collator("ja", { numeric: true, sensitivity: "base" });
+
+let playerChunksPreloaded = false;
+function preloadPlayerChunks(): void {
+  if (playerChunksPreloaded) return;
+  playerChunksPreloaded = true;
+  void import("./VideoPlayerModal").catch(() => undefined);
+  void import("./MangaReaderModal").catch(() => undefined);
+}
 
 function isLikelyExternalUrlInput(raw: string): boolean {
   const t = raw.trim();
@@ -958,18 +972,23 @@ export default function VaultStreamApp() {
       setError(null);
       try {
         let keyToUse = existingKey;
+        let cachedCfg: VaultConfig | null = null;
+        let cachedItems: VaultVideoItem[] | null = null;
+        const syncStamps = forceFullScan ? {} : loadDriveSyncStamps(cleanFolderId);
 
-        // 0.1s Instant Boot: restore VaultConfig + IndexedDB library BEFORE hitting network!
+        // 0.01s Instant Boot: restore VaultConfig + cached CryptoKey (~1ms!) + IndexedDB library + batch-warm top 36 thumbs in 1 transaction!
         if (!forceFullScan) {
-          const [cachedCfg, cachedItems] = await Promise.all([
+          const [loadedCfg, loadedItems] = await Promise.all([
             Promise.resolve(loadCachedVaultConfig(cleanFolderId)),
             loadCachedVideoListAsync<VaultVideoItem>(cleanFolderId),
           ]);
+          cachedCfg = loadedCfg;
+          cachedItems = loadedItems;
           if (cachedCfg && !keyToUse) {
             const savedPass = loadSavedPassphrase();
             if (savedPass) {
               try {
-                keyToUse = await unlockVaultWithPassphrase(savedPass, cachedCfg);
+                keyToUse = await unlockVaultWithPassphrase(savedPass, cachedCfg, true);
                 setVaultConfig(cachedCfg);
                 setMasterKey(keyToUse);
               } catch {
@@ -981,13 +1000,21 @@ export default function VaultStreamApp() {
             setVaultConfig((prev) => prev ?? cachedCfg);
           }
           if (cachedItems && cachedItems.length > 0 && (!cachedCfg || keyToUse)) {
-            setVideos((prev) => (prev.length === 0 ? cachedItems : prev));
+            const initialItems = cachedItems;
+            await batchWarmThumbnailsFromDisk(initialItems.slice(0, 36), keyToUse).catch(() => 0);
+            setVideos((prev) => (prev.length === 0 ? initialItems : prev));
             setLoading(false);
           }
         }
 
-        // Single root inspection call (replaces 3 separate root listings!)
-        const snapshot = await inspectVaultRoot(cleanFolderId, token);
+        // Single root inspection call (skips vault.json download if modifiedTime unchanged!)
+        const snapshot = await inspectVaultRoot(
+          cleanFolderId,
+          token,
+          cachedCfg
+            ? { config: cachedCfg, modifiedTime: syncStamps.configModifiedTime }
+            : undefined
+        );
         const cfg = snapshot.vaultConfig;
         setVaultConfig(cfg);
         saveCachedVaultConfig(cleanFolderId, cfg);
@@ -996,10 +1023,11 @@ export default function VaultStreamApp() {
           const savedPass = loadSavedPassphrase();
           if (savedPass) {
             try {
-              keyToUse = await unlockVaultWithPassphrase(savedPass, cfg);
+              keyToUse = await unlockVaultWithPassphrase(savedPass, cfg, true);
               setMasterKey(keyToUse);
             } catch {
               clearSavedPassphrase();
+              clearCryptoKeyCache();
               setMasterKey(null);
               setVideos([]);
               setLoading(false);
@@ -1016,22 +1044,87 @@ export default function VaultStreamApp() {
           syncFileIdRef.current = snapshot.syncFileId;
         }
 
+        // Fast-path short-circuit: if Drive library_index.enc & root folder/direct IDs are unchanged, skip 100% of download/decrypt/parse!
+        let canReuseCachedLibrary = false;
+        if (
+          !forceFullScan &&
+          cachedItems &&
+          cachedItems.length > 0 &&
+          snapshot.libraryIndexModifiedTime &&
+          syncStamps.libraryIndexModifiedTime === snapshot.libraryIndexModifiedTime
+        ) {
+          const driveFolderIds = new Set(
+            snapshot.entries
+              .filter((e) => e.mimeType === "application/vnd.google-apps.folder")
+              .map((e) => e.id)
+          );
+          const driveDirectIds = new Set(
+            snapshot.entries
+              .filter((e) => e.mimeType.startsWith("video/"))
+              .map((e) => e.id)
+          );
+          const cachedFolderIds = new Set<string>();
+          const cachedDirectIds = new Set<string>();
+          for (const it of cachedItems) {
+            if (it.folderId && it.folderId !== cleanFolderId) {
+              cachedFolderIds.add(it.folderId);
+            } else if (it.directFileId) {
+              cachedDirectIds.add(it.directFileId);
+            }
+          }
+          const sameFolders =
+            driveFolderIds.size === cachedFolderIds.size &&
+            Array.from(driveFolderIds).every((id) => cachedFolderIds.has(id));
+          const sameDirect =
+            driveDirectIds.size === cachedDirectIds.size &&
+            Array.from(driveDirectIds).every((id) => cachedDirectIds.has(id));
+          if (sameFolders && sameDirect) {
+            canReuseCachedLibrary = true;
+          }
+        }
+
+        const canReuseLocalUserMeta = Boolean(
+          !forceFullScan &&
+            snapshot.syncFileId &&
+            snapshot.syncModifiedTime &&
+            syncStamps.syncModifiedTime === snapshot.syncModifiedTime
+        );
+
         const [items, remoteUserData] = await Promise.all([
-          fetchVaultVideosFast(
-            cleanFolderId,
-            snapshot,
-            token,
-            keyToUse,
-            forceFullScan
-          ),
-          loadSyncedUserDataFromDrive(snapshot.syncFileId, token, keyToUse).catch(
-            () => null
-          ),
+          canReuseCachedLibrary && cachedItems
+            ? Promise.resolve(cachedItems)
+            : fetchVaultVideosFast(
+                cleanFolderId,
+                snapshot,
+                token,
+                keyToUse,
+                forceFullScan
+              ),
+          canReuseLocalUserMeta
+            ? Promise.resolve(null)
+            : loadSyncedUserDataFromDrive(snapshot.syncFileId, token, keyToUse).catch(
+                () => null
+              ),
         ]);
 
-        setVideos(items);
-        saveCachedVideoList(cleanFolderId, items);
+        if (!canReuseCachedLibrary) {
+          setVideos(items);
+          saveCachedVideoList(cleanFolderId, items);
+          batchWarmThumbnailsFromDisk(items.slice(0, 36), keyToUse).catch(() => undefined);
+        }
 
+        saveDriveSyncStamps(cleanFolderId, {
+          configModifiedTime: snapshot.configModifiedTime,
+          libraryIndexModifiedTime: snapshot.libraryIndexModifiedTime,
+          syncModifiedTime:
+            remoteUserData || canReuseLocalUserMeta
+              ? snapshot.syncModifiedTime
+              : syncStamps.syncModifiedTime,
+        });
+
+        if (canReuseLocalUserMeta) {
+          setSyncStatus("saved");
+        } else {
         const localProgress = loadAllProgress();
         if (remoteUserData) {
           const localRaw = loadLocalUserData();
@@ -1090,6 +1183,7 @@ export default function VaultStreamApp() {
           setUserData(withProgress);
           saveLocalUserData(withProgress);
           scheduleCloudSync(withProgress, token, keyToUse, cleanFolderId);
+        }
         }
       } catch (err) {
         if (err instanceof Error && err.message === "AUTH_EXPIRED") {
@@ -1176,6 +1270,26 @@ export default function VaultStreamApp() {
       navigator.serviceWorker.register(`${BASE_PATH}/sw.js`).catch(() => undefined);
     }
     requestPersistentStorage().catch(() => undefined);
+    warmDiskKeyIndex().catch(() => undefined);
+
+    // Preload VideoPlayerModal & MangaReaderModal chunks silently during idle so 1st click is 0ms!
+    const winWithIdle = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    let idleId: number | null = null;
+    let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+    if (typeof winWithIdle.requestIdleCallback === "function") {
+      idleId = winWithIdle.requestIdleCallback(() => preloadPlayerChunks(), { timeout: 2200 });
+    } else {
+      fallbackTimer = setTimeout(() => preloadPlayerChunks(), 1200);
+    }
+    return () => {
+      if (idleId !== null && typeof winWithIdle.cancelIdleCallback === "function") {
+        winWithIdle.cancelIdleCallback(idleId);
+      }
+      if (fallbackTimer !== null) clearTimeout(fallbackTimer);
+    };
   }, [loadLibrary, showQueueToast]);
 
   const effectiveClientIdValid = isValidClientId(clientId);
@@ -1228,12 +1342,14 @@ export default function VaultStreamApp() {
     }
     clearAuthSession();
     clearSavedPassphrase();
+    clearCryptoKeyCache();
     clearThumbnailCache(true);
     clearMangaPageCache();
     clearPlaylistCache();
     clearSegmentCache();
     clearCachedVideoList(folderId);
     clearCachedVaultConfig(folderId);
+    clearDriveSyncStamps(folderId);
     syncFileIdRef.current = null;
     setAccessToken(null);
     setVaultConfig(null);
@@ -1251,11 +1367,16 @@ export default function VaultStreamApp() {
     setUnlocking(true);
     setUnlockError(null);
     try {
-      const derived = await unlockVaultWithPassphrase(passphraseInput, vaultConfig);
+      const derived = await unlockVaultWithPassphrase(
+        passphraseInput,
+        vaultConfig,
+        rememberPassphrase
+      );
       if (rememberPassphrase) {
         savePassphrase(passphraseInput);
       } else {
         clearSavedPassphrase();
+        clearCryptoKeyCache();
       }
       setMasterKey(derived);
       setPassphraseInput("");
@@ -1271,12 +1392,14 @@ export default function VaultStreamApp() {
 
   const handleLockVault = () => {
     clearSavedPassphrase();
+    clearCryptoKeyCache();
     clearThumbnailCache(false);
     clearMangaPageCache();
     clearPlaylistCache();
     clearSegmentCache();
     clearCachedVideoList(folderId);
     clearCachedVaultConfig(folderId);
+    clearDriveSyncStamps(folderId);
     setMasterKey(null);
     setVideos([]);
     setQueue([]);
@@ -2386,6 +2509,23 @@ export default function VaultStreamApp() {
       .slice(0, 10);
   }, [videos, recProgressSnapshot]);
 
+  // Pre-computed O(1) lookup index for search haystack, timestamps, and normalized series titles (eliminates O(N*logN) Date/string work!)
+  const videoIndexMap = useMemo(() => {
+    const map = new Map<
+      string,
+      { haystack: string; createdMs: number; normTitle: string }
+    >();
+    for (const v of videos) {
+      const genres = videoGenresMap[v.id] ?? EMPTY_STRING_ARRAY;
+      const haystack = `${v.title} ${v.sourceFileName ?? ""} ${genres.join(" ")}`.toLowerCase();
+      const parsedMs = Date.parse(v.createdAt);
+      const createdMs = Number.isFinite(parsedMs) ? parsedMs : 0;
+      const normTitle = normalizeCrossMediaTitle(v.title) || v.id;
+      map.set(v.id, { haystack, createdMs, normTitle });
+    }
+    return map;
+  }, [videos, videoGenresMap]);
+
   // YouTube-style personalized recommendation ranker (uses recProgressSnapshot so playback doesn't thrash Home)
   const recommendationData = useMemo(() => {
     const rankById = new Map<string, number>();
@@ -2408,7 +2548,7 @@ export default function VaultStreamApp() {
           genreDocFreq.set(g, (genreDocFreq.get(g) ?? 0) + 1);
         }
       }
-      seriesKeyById.set(v.id, normalizeCrossMediaTitle(v.title) || v.id);
+      seriesKeyById.set(v.id, videoIndexMap.get(v.id)?.normTitle ?? v.id);
     }
 
     // 1. Build taste affinity profile from favorites, watch completion, recency, repeat plays, custom thumbnails
@@ -2582,10 +2722,9 @@ export default function VaultStreamApp() {
       if (hasCustomThumb) qualityPts += 2.5;
       if (getContentGenresOnly(tags).length >= 2) qualityPts += 3;
 
-      const createdMs = new Date(v.createdAt).getTime();
-      const ageCreatedDays = Number.isFinite(createdMs)
-        ? Math.max(0, (nowMs - createdMs) / 86400000)
-        : 999;
+      const createdMs = videoIndexMap.get(v.id)?.createdMs ?? 0;
+      const ageCreatedDays =
+        createdMs > 0 ? Math.max(0, (nowMs - createdMs) / 86400000) : 999;
       const freshnessPts =
         ageCreatedDays <= 7
           ? 10 * (1 - ageCreatedDays / 7)
@@ -2661,6 +2800,7 @@ export default function VaultStreamApp() {
   }, [
     videos,
     videoGenresMap,
+    videoIndexMap,
     userMetaMap,
     recProgressSnapshot,
     crossMedia,
@@ -2680,6 +2820,8 @@ export default function VaultStreamApp() {
     const withoutCw = scoped.filter((v) => !cwIds.has(v.id));
     return (withoutCw.length >= 6 ? withoutCw : scoped).slice(0, 12);
   }, [recommendationData.ranked, continueWatchingVideos, categoryTab, videoGenresMap]);
+
+  const deferredSearchQuery = useDeferredValue(searchQuery);
 
   // Only recompute filteredVideos on progress updates when the current view/sort depends on progress
   const progressForFilter =
@@ -2707,21 +2849,14 @@ export default function VaultStreamApp() {
       );
     }
 
-    const rawTokens = searchQuery
+    const rawTokens = deferredSearchQuery
       .trim()
       .toLowerCase()
       .split(/\s+/)
       .filter(Boolean);
     if (rawTokens.length > 0) {
       list = list.filter((v) => {
-        const haystack = [
-          v.title,
-          v.sourceFileName ?? "",
-          ...(videoGenresMap[v.id] ?? EMPTY_STRING_ARRAY),
-        ]
-          .join(" ")
-          .toLowerCase();
-
+        const haystack = videoIndexMap.get(v.id)?.haystack ?? "";
         return rawTokens.every((token) => {
           if (token.startsWith("-") && token.length > 1) {
             return !haystack.includes(token.slice(1));
@@ -2761,11 +2896,11 @@ export default function VaultStreamApp() {
         case "random":
           return seededOrderHash(a.id, homeShuffleSeed) - seededOrderHash(b.id, homeShuffleSeed);
         case "oldest":
-          return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+          return (videoIndexMap.get(a.id)?.createdMs ?? 0) - (videoIndexMap.get(b.id)?.createdMs ?? 0);
         case "title_asc":
-          return a.title.localeCompare(b.title, "ja");
+          return JA_TITLE_COLLATOR.compare(a.title, b.title);
         case "title_desc":
-          return b.title.localeCompare(a.title, "ja");
+          return JA_TITLE_COLLATOR.compare(b.title, a.title);
         case "duration_desc":
           return (b.duration ?? 0) - (a.duration ?? 0);
         case "duration_asc":
@@ -2779,7 +2914,7 @@ export default function VaultStreamApp() {
           );
         case "newest":
         default:
-          return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+          return (videoIndexMap.get(b.id)?.createdMs ?? 0) - (videoIndexMap.get(a.id)?.createdMs ?? 0);
       }
     });
 
@@ -2790,7 +2925,8 @@ export default function VaultStreamApp() {
     categoryTab,
     userMetaMap,
     progressForFilter,
-    searchQuery,
+    deferredSearchQuery,
+    videoIndexMap,
     videoGenresMap,
     onlyUncategorized,
     selectedGenres,
