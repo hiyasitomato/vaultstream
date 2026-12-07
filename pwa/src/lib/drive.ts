@@ -1820,12 +1820,9 @@ export function getCacheSegmentUrls(
     }
   };
 
-  // Low-bitrate (360p) segments for 0ms instant start & smooth scrub preview
-  if (manifest.variants && manifest.variants.length > 0) {
-    collectFromMap(manifest.variants[0].segments, lowCount);
-  }
-  // Original / HD segments for instant crisp playback
-  collectFromMap(manifest.segments, highCount);
+  // Collect original single-rendition segments only (quality switching retired to prevent dual-stream PTS drift)
+  const count = highCount > 0 ? highCount : lowCount;
+  collectFromMap(manifest.segments, count);
 
   return urls;
 }
@@ -1835,18 +1832,13 @@ export function prefetchHlsPlaylist(
   accessToken: string,
   masterKey: CryptoKey | null = null
 ): void {
-  const ids: string[] = [];
-  if (manifest.playlistFileId) ids.push(manifest.playlistFileId);
-  if (manifest.variants) {
-    for (const v of manifest.variants) {
-      if (v.playlistFileId) ids.push(v.playlistFileId);
-    }
-  }
-  for (const pid of ids) {
-    fetchDecryptedPlaylistText(pid, Boolean(manifest.encrypted), accessToken, masterKey).catch(
-      () => undefined
-    );
-  }
+  if (!manifest.playlistFileId) return;
+  fetchDecryptedPlaylistText(
+    manifest.playlistFileId,
+    Boolean(manifest.encrypted),
+    accessToken,
+    masterKey
+  ).catch(() => undefined);
 }
 
 export function prewarmVideoForInstantPlay(
@@ -1915,8 +1907,6 @@ export interface BuiltHlsSource {
   playlistUrl: string;
   objectUrlsToRevoke: string[];
   timeline: SegmentTimelineEntry[];
-  renditionTimelines: SegmentTimelineEntry[][];
-  qualityLabels: string[];
 }
 
 export async function fetchDecryptedPlaylistText(
@@ -2041,76 +2031,7 @@ export async function buildRewrittenHlsPlaylist(
   const encrypted = Boolean(manifest.encrypted);
 
   try {
-    // Multi-bitrate ABR mode (e.g., 360p fast-start + original 1080p/720p)
-    if (manifest.variants && manifest.variants.length > 0) {
-      const origHeight = manifest.height || 1080;
-      const origWidth = manifest.width || 1920;
-      const origBandwidth =
-        manifest.sizeBytes && manifest.duration > 0
-          ? Math.max(1_500_000, Math.round((manifest.sizeBytes * 8) / manifest.duration))
-          : 4_500_000;
-
-      const allRenditions = [
-        ...manifest.variants.map((v) => ({
-          label: v.label,
-          width: v.width,
-          height: v.height,
-          bandwidth: v.bandwidth,
-          playlistFileId: v.playlistFileId,
-          hlsKeyBase64: v.hlsKeyBase64,
-          segments: v.segments,
-        })),
-        {
-          label: `${origHeight}p (高画質)`,
-          width: origWidth,
-          height: origHeight,
-          bandwidth: origBandwidth,
-          playlistFileId: mainPlaylistFileId,
-          hlsKeyBase64: manifest.hlsKeyBase64,
-          segments: mainSegments,
-        },
-      ].sort((a, b) => a.bandwidth - b.bandwidth);
-
-      const texts = await Promise.all(
-        allRenditions.map((r) =>
-          fetchDecryptedPlaylistText(r.playlistFileId, encrypted, accessToken, masterKey)
-        )
-      );
-
-      const masterLines: string[] = ["#EXTM3U", "#EXT-X-VERSION:3"];
-      const renditionTimelines: SegmentTimelineEntry[][] = [];
-
-      allRenditions.forEach((rendition, idx) => {
-        const { mediaPlaylistUrl, timeline } = rewriteSingleMediaPlaylist(
-          texts[idx],
-          rendition.segments,
-          rendition.hlsKeyBase64,
-          objectUrlsToRevoke
-        );
-        renditionTimelines.push(timeline);
-        masterLines.push(
-          `#EXT-X-STREAM-INF:BANDWIDTH=${rendition.bandwidth},RESOLUTION=${rendition.width}x${rendition.height}`
-        );
-        masterLines.push(mediaPlaylistUrl);
-      });
-
-      const masterUrl = URL.createObjectURL(
-        new Blob([masterLines.join("\n")], {
-          type: "application/vnd.apple.mpegurl",
-        })
-      );
-      objectUrlsToRevoke.push(masterUrl);
-
-      return {
-        playlistUrl: masterUrl,
-        objectUrlsToRevoke,
-        timeline: renditionTimelines[renditionTimelines.length - 1] ?? [],
-        renditionTimelines,
-        qualityLabels: allRenditions.map((r) => r.label),
-      };
-    }
-
-    // Single-rendition mode
+    // Always use single original rendition (no master playlist / ABR switching -> zero PTS drift or catch-up jumps)
     const playlistText = await fetchDecryptedPlaylistText(
       mainPlaylistFileId,
       encrypted,
@@ -2128,8 +2049,6 @@ export async function buildRewrittenHlsPlaylist(
       playlistUrl: mediaPlaylistUrl,
       objectUrlsToRevoke,
       timeline,
-      renditionTimelines: [timeline],
-      qualityLabels: [manifest.height ? `${manifest.height}p` : "オリジナル"],
     };
   } catch (err) {
     for (const u of objectUrlsToRevoke) {

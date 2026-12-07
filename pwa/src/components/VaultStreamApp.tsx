@@ -3380,7 +3380,6 @@ export default function VaultStreamApp() {
         bucket.push({ kind: "segment", url });
       };
 
-      const lowSegCount = mode === "fast_start" ? 3 : mode === "favorites_deep" ? 6 : 12;
       const highSegCount = mode === "fast_start" ? 2 : mode === "favorites_deep" ? 24 : 80;
       const mangaPageLimit = mode === "fast_start" ? 20 : mode === "favorites_deep" ? 100 : 200;
 
@@ -3396,16 +3395,13 @@ export default function VaultStreamApp() {
           enqueueThumb(layer2Media, item.spriteFileId, "");
           if (item.manifest) {
             enqueuePlaylist(item.manifest.playlistFileId);
-            for (const vr of item.manifest.variants ?? []) {
-              enqueuePlaylist(vr.playlistFileId);
-            }
             const resumeSec =
               mode === "fast_start" ? 0 : (progressMap[item.id]?.currentTime ?? 0);
             const segUrls = getCacheSegmentUrls(
               item.manifest,
               item.duration,
               resumeSec,
-              lowSegCount,
+              0,
               highSegCount
             );
             // Layer 3 gets the first 2 instant-start segments of every video first,

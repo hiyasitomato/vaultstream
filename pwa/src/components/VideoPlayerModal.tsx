@@ -28,7 +28,6 @@ import {
   Play,
   Rewind,
   Search,
-  Settings2,
   Shuffle,
   SkipBack,
   SkipForward,
@@ -74,29 +73,6 @@ import type {
   VideoUserMeta,
 } from "@/lib/types";
 import VideoCard from "./VideoCard";
-
-type QualityPref = "auto" | "hd" | "low";
-const QUALITY_PREF_STORAGE_KEY = "vaultstream:quality_pref:v1";
-
-function loadQualityPref(): QualityPref {
-  if (typeof window === "undefined") return "auto";
-  try {
-    const raw = window.localStorage.getItem(QUALITY_PREF_STORAGE_KEY);
-    if (raw === "hd" || raw === "low" || raw === "auto") return raw;
-  } catch {
-    // Ignore storage errors
-  }
-  return "auto";
-}
-
-function saveQualityPref(pref: QualityPref): void {
-  if (typeof window === "undefined") return;
-  try {
-    window.localStorage.setItem(QUALITY_PREF_STORAGE_KEY, pref);
-  } catch {
-    // Ignore storage errors
-  }
-}
 
 interface VideoPlayerModalProps {
   video: VaultVideoItem;
@@ -310,17 +286,11 @@ export default function VideoPlayerModal({
   const [error, setError] = useState<string | null>(null);
   const [playbackRate, setPlaybackRate] = useState(1);
   const [speedMenuOpen, setSpeedMenuOpen] = useState(false);
-  const [qualityMenuOpen, setQualityMenuOpen] = useState(false);
-  const [qualityLabels, setQualityLabels] = useState<string[]>([]);
-  const [selectedLevel, setSelectedLevel] = useState<number>(-1); // -1 = Auto ABR
-  const [currentLevel, setCurrentLevel] = useState<number>(0);
   const [cacheProgress, setCacheProgress] = useState<{ cached: number; total: number }>({
     cached: 0,
     total: 0,
   });
-  const [renditionTimelinesState, setRenditionTimelinesState] = useState<
-    SegmentTimelineEntry[][]
-  >([]);
+  const [timelineState, setTimelineState] = useState<SegmentTimelineEntry[]>([]);
   const hlsRef = useRef<Hls | null>(null);
   const [isPaused, setIsPaused] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
@@ -556,8 +526,7 @@ export default function VideoPlayerModal({
     async function setupPlayback() {
       setLoading(true);
       setError(null);
-      setSelectedLevel(-1);
-      setCurrentLevel(0);
+      setTimelineState([]);
 
       try {
         if (currentVideo.kind === "hls" && currentVideo.manifest) {
@@ -576,23 +545,8 @@ export default function VideoPlayerModal({
           }
           timelineRef.current = built.timeline;
           previewSourceRef.current = { kind: "hls", url: built.playlistUrl };
-          setRenditionTimelinesState(built.renditionTimelines);
+          setTimelineState(built.timeline);
           urlsToRevoke = built.objectUrlsToRevoke;
-          setQualityLabels(built.qualityLabels);
-
-          const highestLevel = Math.max(0, built.qualityLabels.length - 1);
-          const pref = loadQualityPref();
-          const initialStartLevel = pref === "low" ? 0 : highestLevel;
-          const initialSelectedLevel =
-            highestLevel === 0
-              ? -1
-              : pref === "hd"
-                ? highestLevel
-                : pref === "low"
-                  ? 0
-                  : -1;
-          setSelectedLevel(initialSelectedLevel);
-          setCurrentLevel(initialStartLevel);
 
           if (Hls.isSupported() && videoEl) {
             hls = new Hls({
@@ -601,13 +555,11 @@ export default function VideoPlayerModal({
               enableSoftwareAES: false,
               lowLatencyMode: false,
               autoStartLoad: true,
-              startLevel: initialStartLevel,
               startPosition: resumePosition > 0 ? resumePosition : -1,
               startFragPrefetch: true,
               maxBufferLength: isConstrainedDevice ? 45 : 120,
               maxMaxBufferLength: isConstrainedDevice ? 90 : 300,
               backBufferLength: isConstrainedDevice ? 30 : 90,
-              abrEwmaDefaultEstimate: 12_000_000,
               fLoader: createCachedDriveFragmentLoader(tokenNow, Hls),
               xhrSetup: (xhr, url) => {
                 if (url.startsWith("https://www.googleapis.com/")) {
@@ -617,16 +569,8 @@ export default function VideoPlayerModal({
             });
             hlsRef.current = hls;
 
-            hls.on(Hls.Events.LEVEL_SWITCHED, (_event, data) => {
-              if (active) setCurrentLevel(data.level);
-            });
-
             hls.on(Hls.Events.MANIFEST_PARSED, () => {
               if (!active || !videoEl) return;
-              if (initialSelectedLevel >= 0 && hls) {
-                hls.currentLevel = initialSelectedLevel;
-                hls.loadLevel = initialSelectedLevel;
-              }
               networkRetryCount = 0;
               mediaRecoverCount = 0;
               videoEl.playbackRate = playbackRateRef.current;
@@ -691,7 +635,6 @@ export default function VideoPlayerModal({
           }
           urlsToRevoke = [blobUrl];
           previewSourceRef.current = { kind: "direct", url: blobUrl };
-          setQualityLabels(["オリジナル"]);
           videoEl.src = blobUrl;
           videoEl.onloadedmetadata = () => {
             if (!active) return;
@@ -1068,7 +1011,6 @@ export default function VideoPlayerModal({
             enableSoftwareAES: false,
             lowLatencyMode: false,
             autoStartLoad: true,
-            startLevel: 0,
             startPosition: wantedSec,
             maxBufferLength: 18,
             maxMaxBufferLength: 32,
@@ -1080,13 +1022,10 @@ export default function VideoPlayerModal({
               }
             },
           });
-          pHls.autoLevelCapping = 0;
           pHls.on(Hls.Events.MEDIA_ATTACHED, () => {
             pHls.loadSource(srcInfo.url);
           });
           pHls.on(Hls.Events.MANIFEST_PARSED, () => {
-            pHls.currentLevel = 0;
-            pHls.autoLevelCapping = 0;
             const s = pendingPreviewSecRef.current;
             const curVid = previewVideoRef.current;
             if (s !== null && curVid) {
@@ -1141,7 +1080,6 @@ export default function VideoPlayerModal({
 
       // Already attached: set vid.currentTime FIRST, then call startLoad(wantedSec) so hls.js seeks the right segment!
       if (previewHlsRef.current) {
-        previewHlsRef.current.currentLevel = 0;
         if (vid.readyState >= 1 && Math.abs(vid.currentTime - wantedSec) > 0.2) {
           vid.currentTime = wantedSec;
         }
@@ -1253,21 +1191,12 @@ export default function VideoPlayerModal({
   // Checks L2 IndexedDB once on mount so already-persisted segments aren't re-downloaded,
   // and keeps the next ~5 minutes (20 segments) ahead of the playhead ready for 0ms seeks!
   useEffect(() => {
-    if (loading || renditionTimelinesState.length === 0) {
+    if (loading || timelineState.length === 0) {
       setCacheProgress({ cached: 0, total: 0 });
       return;
     }
 
-    const targetLevelIdx =
-      selectedLevel >= 0
-        ? Math.min(selectedLevel, renditionTimelinesState.length - 1)
-        : renditionTimelinesState.length - 1;
-    const timeline = renditionTimelinesState[targetLevelIdx] ?? [];
-    if (timeline.length === 0) {
-      setCacheProgress({ cached: 0, total: 0 });
-      return;
-    }
-
+    const timeline = timelineState;
     timelineRef.current = timeline;
 
     let cancelled = false;
@@ -1378,28 +1307,7 @@ export default function VideoPlayerModal({
         loopTimer = null;
       }
     };
-  }, [loading, renditionTimelinesState, selectedLevel, accessToken, video.id]);
-
-  const handleSelectQualityLevel = (levelIndex: number) => {
-    setSelectedLevel(levelIndex);
-    setQualityMenuOpen(false);
-    const highestIdx = Math.max(0, qualityLabels.length - 1);
-    if (levelIndex === -1) {
-      saveQualityPref("auto");
-    } else if (levelIndex >= highestIdx) {
-      saveQualityPref("hd");
-    } else {
-      saveQualityPref("low");
-    }
-    const hls = hlsRef.current;
-    if (!hls) return;
-    hls.currentLevel = levelIndex; // -1 = Auto ABR (HD-first), 0 = low-res, highest = HD
-    showToast(
-      levelIndex === -1
-        ? "画質: 自動（高画質優先）"
-        : `画質: ${qualityLabels[levelIndex] ?? ""}`
-    );
-  };
+  }, [loading, timelineState, accessToken, video.id]);
 
   useEffect(() => {
     const el = videoRef.current as WebKitVideoElement | null;
@@ -1516,8 +1424,8 @@ export default function VideoPlayerModal({
   const controlsVisibleRef = useRef(true);
   const lastUiTimeUpdateRef = useRef(0);
   useEffect(() => {
-    menusOrZoomOpenRef.current = speedMenuOpen || qualityMenuOpen || zoomSeekOpen;
-  }, [speedMenuOpen, qualityMenuOpen, zoomSeekOpen]);
+    menusOrZoomOpenRef.current = speedMenuOpen || zoomSeekOpen;
+  }, [speedMenuOpen, zoomSeekOpen]);
   useEffect(() => {
     controlsVisibleRef.current = controlsVisible;
   }, [controlsVisible]);
@@ -1562,7 +1470,6 @@ export default function VideoPlayerModal({
       ) {
         setControlsVisible(false);
         setSpeedMenuOpen(false);
-        setQualityMenuOpen(false);
       }
     }, 5500);
   }, [isSeekInFlight]);
@@ -1980,7 +1887,6 @@ export default function VideoPlayerModal({
         }
         setControlsVisible(false);
         setSpeedMenuOpen(false);
-        setQualityMenuOpen(false);
       }
     }, 190);
   };
@@ -2617,12 +2523,10 @@ export default function VideoPlayerModal({
                   !isDraggingSeekRef.current &&
                   !isDraggingZoomSeekRef.current &&
                   !zoomSeekOpen &&
-                  !speedMenuOpen &&
-                  !qualityMenuOpen
+                  !speedMenuOpen
                 ) {
                   setControlsVisible(false);
                   setSpeedMenuOpen(false);
-                  setQualityMenuOpen(false);
                 }
               }}
               onContextMenu={(e) => e.preventDefault()}
@@ -2940,8 +2844,7 @@ export default function VideoPlayerModal({
                     isPaused ||
                     hoverSeekRatio !== null ||
                     zoomSeekOpen ||
-                    speedMenuOpen ||
-                    qualityMenuOpen
+                    speedMenuOpen
                       ? "opacity-100"
                       : "pointer-events-none opacity-0"
                   }`}
@@ -3531,64 +3434,12 @@ export default function VideoPlayerModal({
                         </button>
                       )}
 
-                      {/* Quality selector (Auto ABR / 360p fast / HD) */}
-                      {qualityLabels.length > 1 && (
-                        <div className="relative">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setQualityMenuOpen((prev) => !prev);
-                              setSpeedMenuOpen(false);
-                            }}
-                            className="inline-flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-semibold text-sky-300 transition hover:bg-white/15"
-                            title="画質を切り替え"
-                          >
-                            <Settings2 className="h-3.5 w-3.5" />
-                            <span>
-                              {selectedLevel === -1
-                                ? `自動(${(qualityLabels[currentLevel] ?? "").split(" ")[0]})`
-                                : (qualityLabels[selectedLevel] ?? "").split(" ")[0]}
-                            </span>
-                          </button>
-                          {qualityMenuOpen && (
-                            <div className="absolute bottom-10 right-0 z-30 flex min-w-[155px] flex-col overflow-hidden rounded-xl border border-zinc-700 bg-zinc-950/95 py-1 shadow-2xl backdrop-blur-md">
-                              <button
-                                type="button"
-                                onClick={() => handleSelectQualityLevel(-1)}
-                                className={`px-3.5 py-1.5 text-left text-xs transition ${
-                                  selectedLevel === -1
-                                    ? "bg-rose-600 font-bold text-white"
-                                    : "text-zinc-200 hover:bg-zinc-800"
-                                }`}
-                              >
-                                自動 (高画質優先)
-                              </button>
-                              {qualityLabels.map((label, idx) => (
-                                <button
-                                  key={label}
-                                  type="button"
-                                  onClick={() => handleSelectQualityLevel(idx)}
-                                  className={`px-3.5 py-1.5 text-left text-xs transition ${
-                                    selectedLevel === idx
-                                      ? "bg-rose-600 font-bold text-white"
-                                      : "text-zinc-200 hover:bg-zinc-800"
-                                  }`}
-                                >
-                                  {label}
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      )}
-
                       {/* Playback speed selector */}
                       <div className="relative">
                         <button
                           type="button"
                           onClick={() => {
                             setSpeedMenuOpen((prev) => !prev);
-                            setQualityMenuOpen(false);
                           }}
                           className="flex h-8 items-center rounded-lg px-2 font-mono text-xs font-semibold transition hover:bg-white/15"
                           title="再生速度"
