@@ -311,39 +311,104 @@ const CrossMediaMiniThumb = memo(function CrossMediaMiniThumb({
   masterKey,
   label,
   thumbVersion = 0,
+  extraThumbnails,
 }: {
   item: VaultVideoItem;
   accessToken: string;
   masterKey: CryptoKey | null;
   label: string;
   thumbVersion?: number;
+  extraThumbnails?: VideoThumbnailEntry[];
 }) {
   const boxRef = useRef<HTMLDivElement | null>(null);
-  const initialUrl = getSyncCachedThumbnailUrl(
-    item.thumbnailFileId,
-    Boolean(item.encrypted),
-    item.thumbnailModifiedTime
+  const thumbPool = useMemo(() => {
+    const list: Array<{ fileId: string; modifiedTime?: string }> = [];
+    if (item.thumbnailFileId) {
+      list.push({
+        fileId: item.thumbnailFileId,
+        modifiedTime: item.thumbnailModifiedTime,
+      });
+    }
+    if (extraThumbnails && extraThumbnails.length > 0) {
+      for (const et of extraThumbnails) {
+        if (et?.fileId && !list.some((x) => x.fileId === et.fileId)) {
+          list.push({ fileId: et.fileId, modifiedTime: et.updatedAt });
+        }
+      }
+    }
+    return list;
+  }, [item.thumbnailFileId, item.thumbnailModifiedTime, extraThumbnails]);
+
+  const [activeThumbIdx, setActiveThumbIdx] = useState<number>(() =>
+    thumbPool.length > 1 ? Math.floor(Math.random() * thumbPool.length) : 0
   );
+
+  useEffect(() => {
+    if (thumbPool.length <= 1) {
+      setActiveThumbIdx(0);
+    } else {
+      setActiveThumbIdx((prev) =>
+        prev < thumbPool.length ? prev : Math.floor(Math.random() * thumbPool.length)
+      );
+    }
+  }, [item.id, thumbPool.length]);
+
+  useEffect(() => {
+    if (thumbPool.length <= 1) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let disposed = false;
+    const schedule = () => {
+      const delay = 7000 + Math.floor(Math.random() * 5000);
+      timer = setTimeout(() => {
+        if (disposed) return;
+        if (typeof document === "undefined" || !document.hidden) {
+          setActiveThumbIdx((prev) => {
+            if (thumbPool.length <= 1) return 0;
+            let next = Math.floor(Math.random() * thumbPool.length);
+            if (next === prev) next = (prev + 1) % thumbPool.length;
+            return next;
+          });
+        }
+        schedule();
+      }, delay);
+    };
+    schedule();
+    return () => {
+      disposed = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [thumbPool.length]);
+
+  const safeIdx = thumbPool.length > 0 ? activeThumbIdx % thumbPool.length : 0;
+  const activeThumb = thumbPool[safeIdx];
+
+  const initialUrl = activeThumb
+    ? getSyncCachedThumbnailUrl(
+        activeThumb.fileId,
+        Boolean(item.encrypted),
+        activeThumb.modifiedTime
+      )
+    : null;
   const [inView, setInView] = useState(() => Boolean(initialUrl));
   const [url, setUrl] = useState<string | null>(() => initialUrl);
 
   useEffect(() => {
-    if (url || !item.thumbnailFileId) return;
+    if (url || !activeThumb) return;
     const el = boxRef.current;
     if (!el) return;
     return observeElementOnce(el, () => setInView(true), "900px 200px");
-  }, [url, item.thumbnailFileId]);
+  }, [url, activeThumb]);
 
   useEffect(() => {
     let active = true;
-    if (!item.thumbnailFileId) {
+    if (!activeThumb) {
       setUrl(null);
       return;
     }
     const sync = getSyncCachedThumbnailUrl(
-      item.thumbnailFileId,
+      activeThumb.fileId,
       Boolean(item.encrypted),
-      item.thumbnailModifiedTime
+      activeThumb.modifiedTime
     );
     if (sync) {
       setUrl(sync);
@@ -351,11 +416,11 @@ const CrossMediaMiniThumb = memo(function CrossMediaMiniThumb({
     }
     if (!inView) return;
     driveFetchCachedThumbnailUrl(
-      item.thumbnailFileId,
+      activeThumb.fileId,
       accessToken,
       Boolean(item.encrypted),
       masterKey,
-      item.thumbnailModifiedTime,
+      activeThumb.modifiedTime,
       "normal"
     )
       .then((u) => {
@@ -367,8 +432,7 @@ const CrossMediaMiniThumb = memo(function CrossMediaMiniThumb({
     };
   }, [
     inView,
-    item.thumbnailFileId,
-    item.thumbnailModifiedTime,
+    activeThumb,
     item.encrypted,
     accessToken,
     masterKey,
@@ -5209,6 +5273,7 @@ export default function VaultStreamApp() {
                                 masterKey={masterKey}
                                 label={`アニメ ${set.videos.length}本`}
                                 thumbVersion={thumbVersions[set.videos[0].id] ?? 0}
+                                extraThumbnails={userMetaMap[set.videos[0].id]?.extraThumbnails}
                               />
                             </div>
                             <p className="line-clamp-1 text-xs font-bold text-white">
@@ -5811,6 +5876,7 @@ export default function VaultStreamApp() {
           onProgressUpdated={handleProgressUpdated}
           onThumbnailUpdated={handleThumbnailUpdated}
           thumbVersions={thumbVersions}
+          userMetaMap={userMetaMap}
           onAuthExpired={handleAuthExpired}
           onClose={handleCloseManga}
         />

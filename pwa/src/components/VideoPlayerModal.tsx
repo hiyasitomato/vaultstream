@@ -160,55 +160,119 @@ const SmallThumb = memo(function SmallThumb({
   accessToken,
   masterKey,
   thumbVersion = 0,
+  extraThumbnails,
 }: {
   video: VaultVideoItem;
   accessToken: string;
   masterKey: CryptoKey | null;
   thumbVersion?: number;
+  extraThumbnails?: VideoThumbnailEntry[];
 }) {
+  const thumbPool = useMemo(() => {
+    const list: Array<{ fileId: string; modifiedTime?: string }> = [];
+    if (video.thumbnailFileId) {
+      list.push({
+        fileId: video.thumbnailFileId,
+        modifiedTime: video.thumbnailModifiedTime,
+      });
+    }
+    if (extraThumbnails && extraThumbnails.length > 0) {
+      for (const et of extraThumbnails) {
+        if (et?.fileId && !list.some((x) => x.fileId === et.fileId)) {
+          list.push({ fileId: et.fileId, modifiedTime: et.updatedAt });
+        }
+      }
+    }
+    return list;
+  }, [video.thumbnailFileId, video.thumbnailModifiedTime, extraThumbnails]);
+
+  const [activeThumbIdx, setActiveThumbIdx] = useState<number>(() =>
+    thumbPool.length > 1 ? Math.floor(Math.random() * thumbPool.length) : 0
+  );
+
+  useEffect(() => {
+    if (thumbPool.length <= 1) {
+      setActiveThumbIdx(0);
+    } else {
+      setActiveThumbIdx((prev) =>
+        prev < thumbPool.length ? prev : Math.floor(Math.random() * thumbPool.length)
+      );
+    }
+  }, [video.id, thumbPool.length]);
+
+  useEffect(() => {
+    if (thumbPool.length <= 1) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let disposed = false;
+    const schedule = () => {
+      const delay = 7000 + Math.floor(Math.random() * 5000);
+      timer = setTimeout(() => {
+        if (disposed) return;
+        if (typeof document === "undefined" || !document.hidden) {
+          setActiveThumbIdx((prev) => {
+            if (thumbPool.length <= 1) return 0;
+            let next = Math.floor(Math.random() * thumbPool.length);
+            if (next === prev) next = (prev + 1) % thumbPool.length;
+            return next;
+          });
+        }
+        schedule();
+      }, delay);
+    };
+    schedule();
+    return () => {
+      disposed = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [thumbPool.length]);
+
+  const safeIdx = thumbPool.length > 0 ? activeThumbIdx % thumbPool.length : 0;
+  const activeThumb = thumbPool[safeIdx];
+
   const [url, setUrl] = useState<string | null>(() =>
-    getSyncCachedThumbnailUrl(
-      video.thumbnailFileId,
-      Boolean(video.encrypted),
-      video.thumbnailModifiedTime
-    )
+    activeThumb
+      ? getSyncCachedThumbnailUrl(
+          activeThumb.fileId,
+          Boolean(video.encrypted),
+          activeThumb.modifiedTime
+        )
+      : null
   );
 
   useEffect(() => {
     let active = true;
-    if (!video.thumbnailFileId) {
+    if (!activeThumb) {
       setUrl(null);
       return;
     }
     const syncHit = getSyncCachedThumbnailUrl(
-      video.thumbnailFileId,
+      activeThumb.fileId,
       Boolean(video.encrypted),
-      video.thumbnailModifiedTime
+      activeThumb.modifiedTime
     );
     if (syncHit) {
       setUrl(syncHit);
       return;
     }
     driveFetchCachedThumbnailUrl(
-      video.thumbnailFileId,
+      activeThumb.fileId,
       accessToken,
       Boolean(video.encrypted),
       masterKey,
-      video.thumbnailModifiedTime,
+      activeThumb.modifiedTime,
       "normal"
     )
       .then((u) => {
         if (active) setUrl(u);
       })
       .catch(() => {
-        if (active) setUrl(null);
+        if (active) setUrl((prev) => prev ?? null);
       });
     return () => {
       active = false;
     };
   }, [
-    video.thumbnailFileId,
-    video.thumbnailModifiedTime,
+    activeThumb,
     video.encrypted,
     accessToken,
     masterKey,
@@ -228,6 +292,11 @@ const SmallThumb = memo(function SmallThumb({
         <div className="flex h-full w-full items-center justify-center text-zinc-700">
           <Film className="h-4 w-4" />
         </div>
+      )}
+      {thumbPool.length > 1 && (
+        <span className="pointer-events-none absolute bottom-1 left-1 rounded bg-emerald-950/90 px-1 py-0.5 font-mono text-[8px] font-semibold text-emerald-200 ring-1 ring-emerald-500/40">
+          {safeIdx + 1}/{thumbPool.length}
+        </span>
       )}
       {video.duration > 0 && (
         <span className="absolute bottom-1 right-1 rounded bg-black/85 px-1 py-0.5 font-mono text-[9px] font-semibold text-white">
@@ -485,7 +554,6 @@ export default function VideoPlayerModal({
 
   // Multi-thumbnail manager panel + 1-tap scene jump + in-app 225-frame high-density sprite upgrader!
   const [thumbPanelOpen, setThumbPanelOpen] = useState(false);
-  const thumbJumpCycleRef = useRef<number>(0);
   const [spriteUpgradeState, setSpriteUpgradeState] = useState<{
     running: boolean;
     done: number;
@@ -2958,6 +3026,20 @@ export default function VideoPlayerModal({
     await deleteExtraThumbnailInDrive(fileId, accessTokenRef.current).catch(() => undefined);
   };
 
+  const nearestThumbEntry = useMemo(() => {
+    if (allThumbEntries.length === 0) return null;
+    let best = allThumbEntries[0];
+    let bestDist = Math.abs(best.timeSec - currentTimeSec);
+    for (let i = 1; i < allThumbEntries.length; i++) {
+      const dist = Math.abs(allThumbEntries[i].timeSec - currentTimeSec);
+      if (dist < bestDist || (dist === bestDist && allThumbEntries[i].timeSec < best.timeSec)) {
+        best = allThumbEntries[i];
+        bestDist = dist;
+      }
+    }
+    return best;
+  }, [allThumbEntries, currentTimeSec]);
+
   const handleJumpToThumbnailPosition = useCallback(() => {
     if (allThumbEntries.length === 0) {
       seekToTime(effectiveThumbTimeSec);
@@ -2970,12 +3052,34 @@ export default function VideoPlayerModal({
       showToast(`サムネイル位置 (${formatDuration(target.timeSec)}) へ移動`);
       return;
     }
-    const idx = thumbJumpCycleRef.current % allThumbEntries.length;
-    thumbJumpCycleRef.current = idx + 1;
-    const target = allThumbEntries[idx];
+    const el = videoRef.current;
+    const nowSec =
+      pendingSeekTargetRef.current !== null
+        ? pendingSeekTargetRef.current.sec
+        : el && el.readyState >= 1 && Number.isFinite(el.currentTime)
+          ? el.currentTime
+          : currentTimeSec;
+    const sortedByTime = [...allThumbEntries].sort((a, b) => a.timeSec - b.timeSec);
+    let nearestIdx = 0;
+    let nearestDist = Math.abs(sortedByTime[0].timeSec - nowSec);
+    for (let i = 1; i < sortedByTime.length; i++) {
+      const d = Math.abs(sortedByTime[i].timeSec - nowSec);
+      if (d < nearestDist) {
+        nearestDist = d;
+        nearestIdx = i;
+      }
+    }
+    // Jump to the nearest thumbnail from current bar; if already within 1.5s of it, advance to the next saved thumbnail
+    const targetIdx =
+      nearestDist <= 1.5 ? (nearestIdx + 1) % sortedByTime.length : nearestIdx;
+    const target = sortedByTime[targetIdx];
     seekToTime(target.timeSec);
-    showToast(`サムネ ${target.label} (${formatDuration(target.timeSec)}) へ移動`);
-  }, [allThumbEntries, effectiveThumbTimeSec, seekToTime, showToast]);
+    showToast(
+      nearestDist <= 1.5
+        ? `次のサムネ ${target.label} (${formatDuration(target.timeSec)}) へ移動`
+        : `最寄りのサムネ ${target.label} (${formatDuration(target.timeSec)}) へ移動`
+    );
+  }, [allThumbEntries, currentTimeSec, effectiveThumbTimeSec, seekToTime, showToast]);
 
   // In-app 15x15 (225-frame) High-Density Storyboard Sprite Upgrader!
   const handleUpgradeSpriteSheet = async () => {
@@ -4587,14 +4691,18 @@ export default function VideoPlayerModal({
                           className="inline-flex h-7 items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-950/70 px-2 font-mono text-[11px] font-semibold text-emerald-200 transition hover:bg-emerald-900/90 active:scale-95"
                           title={
                             allThumbEntries.length > 1
-                              ? `登録済みサムネ (${allThumbEntries.length}枚) の位置へ順番にジャンプ`
+                              ? `現在位置から一番近いサムネ (${formatDuration(nearestThumbEntry ? nearestThumbEntry.timeSec : effectiveThumbTimeSec)}) へジャンプ`
                               : `サムネイルの位置 (${formatDuration(effectiveThumbTimeSec)}) へジャンプ`
                           }
                           aria-label="サムネイル位置へジャンプ"
                         >
                           <MapPin className="h-3 w-3 shrink-0" />
                           <span className="font-sans hidden sm:inline">サムネ位置</span>
-                          <span>{formatDuration(effectiveThumbTimeSec)}</span>
+                          <span>
+                            {formatDuration(
+                              nearestThumbEntry ? nearestThumbEntry.timeSec : effectiveThumbTimeSec
+                            )}
+                          </span>
                         </button>
                       )}
                     </div>
@@ -4911,24 +5019,25 @@ export default function VideoPlayerModal({
                         {(durationSec || video.duration) > 0 && (
                           <button
                             type="button"
-                            onClick={() => {
-                              const el = videoRef.current;
-                              if (!el) return;
-                              el.currentTime = effectiveThumbTimeSec;
-                              setCurrentTimeSec(effectiveThumbTimeSec);
-                              showToast(
-                                `サムネイルの位置 (${formatDuration(effectiveThumbTimeSec)}) へ移動しました`
-                              );
-                            }}
+                            onClick={() => handleJumpToThumbnailPosition()}
                             className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold transition ${
                               isCustomThumbTime
                                 ? "bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30"
                                 : "bg-zinc-800 text-zinc-300 hover:bg-zinc-700 hover:text-white"
                             }`}
-                            title="クリックでサムネイルのシーンへジャンプ"
+                            title={
+                              allThumbEntries.length > 1
+                                ? `現在位置から一番近いサムネ (${formatDuration(nearestThumbEntry ? nearestThumbEntry.timeSec : effectiveThumbTimeSec)}) へジャンプ`
+                                : "クリックでサムネイルのシーンへジャンプ"
+                            }
                           >
                             <Camera className="h-2.5 w-2.5" />
-                            <span>サムネ {formatDuration(effectiveThumbTimeSec)}</span>
+                            <span>
+                              サムネ{" "}
+                              {formatDuration(
+                                nearestThumbEntry ? nearestThumbEntry.timeSec : effectiveThumbTimeSec
+                              )}
+                            </span>
                           </button>
                         )}
                         {cacheProgress.total > 0 && (
@@ -5048,6 +5157,7 @@ export default function VideoPlayerModal({
                                   accessToken={accessToken}
                                   masterKey={masterKey}
                                   thumbVersion={thumbVersions[item.id] ?? 0}
+                                  extraThumbnails={userMetaMap[item.id]?.extraThumbnails}
                                 />
                                 <div className="min-w-0 flex-1">
                                   <span
@@ -5142,6 +5252,7 @@ export default function VideoPlayerModal({
                                   accessToken={accessToken}
                                   masterKey={masterKey}
                                   thumbVersion={thumbVersions[item.id] ?? 0}
+                                  extraThumbnails={userMetaMap[item.id]?.extraThumbnails}
                                 />
                                 <div className="min-w-0 flex-1">
                                   <p className="line-clamp-2 text-[11px] font-semibold leading-snug text-zinc-100">
@@ -5279,6 +5390,7 @@ export default function VideoPlayerModal({
                             accessToken={accessToken}
                             masterKey={masterKey}
                             thumbVersion={thumbVersions[item.id] ?? 0}
+                            extraThumbnails={userMetaMap[item.id]?.extraThumbnails}
                           />
                           <div className="min-w-0 flex-1">
                             <p
@@ -5423,6 +5535,7 @@ export default function VideoPlayerModal({
                               accessToken={accessToken}
                               masterKey={masterKey}
                               thumbVersion={thumbVersions[sv.id] ?? 0}
+                              extraThumbnails={userMetaMap[sv.id]?.extraThumbnails}
                             />
                             <div className="min-w-0 flex-1">
                               <span
@@ -5540,6 +5653,7 @@ export default function VideoPlayerModal({
                                 accessToken={accessToken}
                                 masterKey={masterKey}
                                 thumbVersion={thumbVersions[rel.id] ?? 0}
+                                extraThumbnails={userMetaMap[rel.id]?.extraThumbnails}
                               />
                               <div className="min-w-0 flex-1">
                                 <p className="line-clamp-2 text-xs font-semibold leading-snug text-zinc-100">

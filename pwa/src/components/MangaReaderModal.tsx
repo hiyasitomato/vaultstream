@@ -43,7 +43,12 @@ import type { RelatedWorkRecommendation } from "@/lib/crossMedia";
 import { acquireBodyScrollLock } from "@/lib/bodyScrollLock";
 import { observeElementOnce, observeElementVisibility } from "@/lib/sharedObserver";
 import { saveVideoProgress } from "@/lib/storage";
-import type { PlaybackProgress, VaultVideoItem } from "@/lib/types";
+import type {
+  PlaybackProgress,
+  VaultVideoItem,
+  VideoThumbnailEntry,
+  VideoUserMeta,
+} from "@/lib/types";
 
 interface MangaReaderModalProps {
   manga: VaultVideoItem;
@@ -73,6 +78,7 @@ interface MangaReaderModalProps {
   onProgressUpdated: (id: string, progress: PlaybackProgress) => void;
   onThumbnailUpdated?: (id: string, capturedPage: number, updatedAtIso?: string) => void;
   thumbVersions?: Record<string, number>;
+  userMetaMap?: Record<string, VideoUserMeta>;
   onAuthExpired: () => void;
   onClose: () => void;
 }
@@ -82,40 +88,105 @@ const PickerThumb = memo(function PickerThumb({
   accessToken,
   masterKey,
   thumbVersion = 0,
+  extraThumbnails,
 }: {
   item: VaultVideoItem;
   accessToken: string;
   masterKey: CryptoKey | null;
   thumbVersion?: number;
+  extraThumbnails?: VideoThumbnailEntry[];
 }) {
+  const thumbPool = useMemo(() => {
+    const list: Array<{ fileId: string; modifiedTime?: string }> = [];
+    if (item.thumbnailFileId) {
+      list.push({
+        fileId: item.thumbnailFileId,
+        modifiedTime: item.thumbnailModifiedTime,
+      });
+    }
+    if (extraThumbnails && extraThumbnails.length > 0) {
+      for (const et of extraThumbnails) {
+        if (et?.fileId && !list.some((x) => x.fileId === et.fileId)) {
+          list.push({ fileId: et.fileId, modifiedTime: et.updatedAt });
+        }
+      }
+    }
+    return list;
+  }, [item.thumbnailFileId, item.thumbnailModifiedTime, extraThumbnails]);
+
+  const [activeThumbIdx, setActiveThumbIdx] = useState<number>(() =>
+    thumbPool.length > 1 ? Math.floor(Math.random() * thumbPool.length) : 0
+  );
+
+  useEffect(() => {
+    if (thumbPool.length <= 1) {
+      setActiveThumbIdx(0);
+    } else {
+      setActiveThumbIdx((prev) =>
+        prev < thumbPool.length ? prev : Math.floor(Math.random() * thumbPool.length)
+      );
+    }
+  }, [item.id, thumbPool.length]);
+
+  useEffect(() => {
+    if (thumbPool.length <= 1) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let disposed = false;
+    const schedule = () => {
+      const delay = 7000 + Math.floor(Math.random() * 5000);
+      timer = setTimeout(() => {
+        if (disposed) return;
+        if (typeof document === "undefined" || !document.hidden) {
+          setActiveThumbIdx((prev) => {
+            if (thumbPool.length <= 1) return 0;
+            let next = Math.floor(Math.random() * thumbPool.length);
+            if (next === prev) next = (prev + 1) % thumbPool.length;
+            return next;
+          });
+        }
+        schedule();
+      }, delay);
+    };
+    schedule();
+    return () => {
+      disposed = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [thumbPool.length]);
+
+  const safeIdx = thumbPool.length > 0 ? activeThumbIdx % thumbPool.length : 0;
+  const activeThumb = thumbPool[safeIdx];
+
   const [url, setUrl] = useState<string | null>(() =>
-    getSyncCachedThumbnailUrl(
-      item.thumbnailFileId,
-      Boolean(item.encrypted),
-      item.thumbnailModifiedTime
-    )
+    activeThumb
+      ? getSyncCachedThumbnailUrl(
+          activeThumb.fileId,
+          Boolean(item.encrypted),
+          activeThumb.modifiedTime
+        )
+      : null
   );
   useEffect(() => {
     let active = true;
-    if (!item.thumbnailFileId) {
+    if (!activeThumb) {
       setUrl(null);
       return;
     }
     const sync = getSyncCachedThumbnailUrl(
-      item.thumbnailFileId,
+      activeThumb.fileId,
       Boolean(item.encrypted),
-      item.thumbnailModifiedTime
+      activeThumb.modifiedTime
     );
     if (sync) {
       setUrl(sync);
       return;
     }
     driveFetchCachedThumbnailUrl(
-      item.thumbnailFileId,
+      activeThumb.fileId,
       accessToken,
       Boolean(item.encrypted),
       masterKey,
-      item.thumbnailModifiedTime,
+      activeThumb.modifiedTime,
       "normal"
     )
       .then((u) => {
@@ -126,8 +197,7 @@ const PickerThumb = memo(function PickerThumb({
       active = false;
     };
   }, [
-    item.thumbnailFileId,
-    item.thumbnailModifiedTime,
+    activeThumb,
     item.encrypted,
     accessToken,
     masterKey,
@@ -143,6 +213,11 @@ const PickerThumb = memo(function PickerThumb({
         <div className="flex h-full w-full items-center justify-center text-zinc-600">
           <Film className="h-4 w-4" />
         </div>
+      )}
+      {thumbPool.length > 1 && (
+        <span className="pointer-events-none absolute bottom-0.5 left-0.5 rounded bg-emerald-950/90 px-1 py-0.5 font-mono text-[8px] font-semibold text-emerald-200 ring-1 ring-emerald-500/40">
+          {safeIdx + 1}/{thumbPool.length}
+        </span>
       )}
     </div>
   );
@@ -298,6 +373,7 @@ export default function MangaReaderModal({
   onProgressUpdated,
   onThumbnailUpdated,
   thumbVersions = {},
+  userMetaMap,
   onAuthExpired,
   onClose,
 }: MangaReaderModalProps) {
@@ -2025,6 +2101,7 @@ export default function MangaReaderModal({
                 accessToken={accessToken}
                 masterKey={masterKey}
                 thumbVersion={thumbVersions[(nextQueueItem ?? nextManga)!.id] ?? 0}
+                extraThumbnails={userMetaMap?.[(nextQueueItem ?? nextManga)!.id]?.extraThumbnails}
               />
               <div className="min-w-0 flex-1">
                 <p className="text-[10px] font-bold text-amber-300">
@@ -2116,6 +2193,7 @@ export default function MangaReaderModal({
                         accessToken={accessToken}
                         masterKey={masterKey}
                         thumbVersion={thumbVersions[item.id] ?? 0}
+                        extraThumbnails={userMetaMap?.[item.id]?.extraThumbnails}
                       />
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5">
@@ -2252,6 +2330,7 @@ export default function MangaReaderModal({
                           accessToken={accessToken}
                           masterKey={masterKey}
                           thumbVersion={thumbVersions[item.id] ?? 0}
+                          extraThumbnails={userMetaMap?.[item.id]?.extraThumbnails}
                         />
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-1">
@@ -2341,6 +2420,7 @@ export default function MangaReaderModal({
                         accessToken={accessToken}
                         masterKey={masterKey}
                         thumbVersion={thumbVersions[v.id] ?? 0}
+                        extraThumbnails={userMetaMap?.[v.id]?.extraThumbnails}
                       />
                       <div className="min-w-0 flex-1">
                         <p className="line-clamp-2 text-xs font-semibold text-white">{v.title}</p>
@@ -2372,6 +2452,7 @@ export default function MangaReaderModal({
                       accessToken={accessToken}
                       masterKey={masterKey}
                       thumbVersion={thumbVersions[v.id] ?? 0}
+                      extraThumbnails={userMetaMap?.[v.id]?.extraThumbnails}
                     />
                     <div className="min-w-0 flex-1">
                       <p className="line-clamp-2 text-xs font-semibold text-zinc-100">{v.title}</p>
