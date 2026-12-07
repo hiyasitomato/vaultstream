@@ -17,7 +17,12 @@ import {
 import { extractSeriesBadge, getGenreStyle, sortGenresForCard } from "@/lib/genres";
 import { prefetchSegmentUrl } from "@/lib/segmentCache";
 import { observeElementOnce } from "@/lib/sharedObserver";
-import type { CustomGenreDef, PlaybackProgress, VaultVideoItem } from "@/lib/types";
+import type {
+  CustomGenreDef,
+  PlaybackProgress,
+  VaultVideoItem,
+  VideoThumbnailEntry,
+} from "@/lib/types";
 
 const CARD_DATE_FORMATTER = new Intl.DateTimeFormat("ja-JP", {
   month: "short",
@@ -40,6 +45,7 @@ interface VideoCardProps {
   progress?: PlaybackProgress;
   thumbnailTimeSec?: number;
   thumbnailAutoPicked?: boolean;
+  extraThumbnails?: VideoThumbnailEntry[];
   thumbVersion?: number;
   compact?: boolean;
   portraitCover?: boolean;
@@ -66,6 +72,7 @@ function VideoCard({
   progress,
   thumbnailTimeSec,
   thumbnailAutoPicked = false,
+  extraThumbnails,
   thumbVersion = 0,
   compact = false,
   portraitCover = false,
@@ -83,12 +90,53 @@ function VideoCard({
   const cardRef = useRef<HTMLDivElement | null>(null);
   const hoverPrefetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isVisibleNowRef = useRef(false);
+  const isHoveringRef = useRef(false);
   const thumbRectRef = useRef<{ left: number; width: number } | null>(null);
-  const initialThumbUrl = getSyncCachedThumbnailUrl(
-    video.thumbnailFileId,
-    Boolean(video.encrypted),
-    video.thumbnailModifiedTime
+
+  const primaryThumbTimeSec =
+    typeof thumbnailTimeSec === "number" && Number.isFinite(thumbnailTimeSec)
+      ? thumbnailTimeSec
+      : video.duration > 2
+        ? Math.min(Math.max(video.duration * 0.1, 1), 15)
+        : 0;
+
+  // Pool of all thumbnails for this video (primary + extra user-added thumbnails for random rotation!)
+  const thumbPool = useMemo(() => {
+    const list: Array<{ fileId: string; modifiedTime?: string; timeSec: number }> = [];
+    if (video.thumbnailFileId) {
+      list.push({
+        fileId: video.thumbnailFileId,
+        modifiedTime: video.thumbnailModifiedTime,
+        timeSec: primaryThumbTimeSec,
+      });
+    }
+    if (extraThumbnails && extraThumbnails.length > 0) {
+      for (const et of extraThumbnails) {
+        if (et?.fileId) {
+          list.push({
+            fileId: et.fileId,
+            modifiedTime: et.updatedAt,
+            timeSec: et.timeSec,
+          });
+        }
+      }
+    }
+    return list;
+  }, [video.thumbnailFileId, video.thumbnailModifiedTime, primaryThumbTimeSec, extraThumbnails]);
+
+  const [activeThumbIdx, setActiveThumbIdx] = useState<number>(() =>
+    thumbPool.length > 1 ? Math.floor(Math.random() * thumbPool.length) : 0
   );
+  const safeThumbIdx = thumbPool.length > 0 ? activeThumbIdx % thumbPool.length : 0;
+  const activeThumb = thumbPool[safeThumbIdx] ?? null;
+
+  const initialThumbUrl = activeThumb
+    ? getSyncCachedThumbnailUrl(
+        activeThumb.fileId,
+        Boolean(video.encrypted),
+        activeThumb.modifiedTime
+      )
+    : null;
   const [inView, setInView] = useState(() => Boolean(initialThumbUrl));
   const [thumbUrl, setThumbUrl] = useState<string | null>(() => initialThumbUrl);
   const [spriteUrl, setSpriteUrl] = useState<string | null>(() =>
@@ -100,6 +148,25 @@ function VideoCard({
   });
   const [scrubRatio, setScrubRatio] = useState<number | null>(null);
   const [tagsExpanded, setTagsExpanded] = useState(false);
+
+  // Gently rotate randomly among multiple thumbnails when the video has >1 thumbnail!
+  useEffect(() => {
+    if (thumbPool.length <= 1 || !inView) return;
+    // Stagger interval per card (7–12s) so cards don't flip in lockstep
+    const intervalMs = 7000 + Math.floor(Math.random() * 5000);
+    const id = setInterval(() => {
+      if (isHoveringRef.current || document.visibilityState === "hidden") return;
+      setActiveThumbIdx((prev) => {
+        if (thumbPool.length <= 1) return 0;
+        let next = Math.floor(Math.random() * thumbPool.length);
+        if (next === prev % thumbPool.length) {
+          next = (next + 1) % thumbPool.length;
+        }
+        return next;
+      });
+    }, intervalMs);
+    return () => clearInterval(id);
+  }, [thumbPool.length, inView]);
 
   useEffect(() => {
     if (!spriteUrl) return;
@@ -115,7 +182,7 @@ function VideoCard({
       if (!active || img.naturalWidth <= 0 || img.naturalHeight <= 0) return;
       const cols = Math.max(1, Math.round(img.naturalWidth / 160));
       const rows = Math.max(1, Math.round(img.naturalHeight / 90));
-      if (cols >= 4 && rows >= 4 && cols <= 16 && rows <= 16) {
+      if (cols >= 4 && rows >= 4 && cols <= 25 && rows <= 25) {
         const nextGrid = { cols, rows };
         setCachedSpriteGrid(spriteUrl, nextGrid);
         setSpriteGrid(nextGrid);
@@ -138,8 +205,8 @@ function VideoCard({
   }, []);
 
   useEffect(() => {
-    // Skip IntersectionObserver registration completely when thumbnail is already cached or missing!
-    if (thumbUrl || !video.thumbnailFileId) return;
+    // Skip IntersectionObserver registration completely when thumbnail is already cached and single!
+    if ((thumbUrl && thumbPool.length <= 1) || !activeThumb) return;
     const el = cardRef.current;
     if (!el) return;
     // Shared singleton IntersectionObservers across all cards (zero per-card observer overhead!)
@@ -160,19 +227,19 @@ function VideoCard({
       unsubPreload();
       unsubVisible();
     };
-  }, [thumbUrl, video.thumbnailFileId]);
+  }, [thumbUrl, thumbPool.length, activeThumb]);
 
   useEffect(() => {
     let active = true;
-    if (!video.thumbnailFileId) {
+    if (!activeThumb) {
       setThumbUrl(null);
       return;
     }
 
     const syncHit = getSyncCachedThumbnailUrl(
-      video.thumbnailFileId,
+      activeThumb.fileId,
       Boolean(video.encrypted),
-      video.thumbnailModifiedTime
+      activeThumb.modifiedTime
     );
     if (syncHit) {
       setThumbUrl(syncHit);
@@ -181,18 +248,18 @@ function VideoCard({
     if (!inView) return;
 
     driveFetchCachedThumbnailUrl(
-      video.thumbnailFileId,
+      activeThumb.fileId,
       accessToken,
       Boolean(video.encrypted),
       masterKey,
-      video.thumbnailModifiedTime,
+      activeThumb.modifiedTime,
       isVisibleNowRef.current ? "high" : "normal"
     )
       .then((url) => {
         if (active) setThumbUrl(url);
       })
       .catch(() => {
-        if (active) setThumbUrl(null);
+        if (active) setThumbUrl((prev) => prev ?? null);
       });
 
     return () => {
@@ -200,8 +267,7 @@ function VideoCard({
     };
   }, [
     inView,
-    video.thumbnailFileId,
-    video.thumbnailModifiedTime,
+    activeThumb,
     video.encrypted,
     accessToken,
     masterKey,
@@ -303,23 +369,19 @@ function VideoCard({
   const spriteRow = spriteFrameIndex >= 0 ? Math.floor(spriteFrameIndex / spriteGrid.cols) : 0;
   const showingScrubSprite = scrubRatio !== null && Boolean(spriteUrl);
 
-  // Default packer thumbnail timestamp if user hasn't picked a custom frame yet
-  const effectiveThumbTimeSec =
-    typeof thumbnailTimeSec === "number" && Number.isFinite(thumbnailTimeSec)
-      ? thumbnailTimeSec
-      : video.duration > 2
-        ? Math.min(Math.max(video.duration * 0.1, 1), 15)
-        : 0;
+  // Timestamp of whichever thumbnail (primary or random extra) is currently displayed on the card!
+  const effectiveThumbTimeSec = activeThumb ? activeThumb.timeSec : primaryThumbTimeSec;
   const isCustomThumbTime =
-    typeof thumbnailTimeSec === "number" && Number.isFinite(thumbnailTimeSec);
-  const isManualThumb = isCustomThumbTime && !thumbnailAutoPicked;
-  const isAutoThumb = isCustomThumbTime && thumbnailAutoPicked;
+    safeThumbIdx > 0 || (typeof thumbnailTimeSec === "number" && Number.isFinite(thumbnailTimeSec));
+  const isManualThumb = safeThumbIdx > 0 || (isCustomThumbTime && !thumbnailAutoPicked);
+  const isAutoThumb = safeThumbIdx === 0 && isCustomThumbTime && thumbnailAutoPicked;
 
   return (
     <div
       ref={cardRef}
       onPointerEnter={(e) => {
         if (e.pointerType !== "mouse") return;
+        isHoveringRef.current = true;
         if (video.kind === "manga") {
           const pages = video.manifest?.pages ?? [];
           if (pages.length > 0) {
@@ -372,6 +434,7 @@ function VideoCard({
       }}
       onPointerLeave={(e) => {
         if (e.pointerType !== "mouse") return;
+        isHoveringRef.current = false;
         thumbRectRef.current = null;
         setScrubRatio(null);
         if (hoverPrefetchTimerRef.current) {
@@ -423,7 +486,7 @@ function VideoCard({
             thumbRectRef.current = null;
             setScrubRatio(null);
           }}
-          className="absolute inset-0 block h-full w-full select-none text-left focus:outline-none"
+          className="absolute inset-0 z-0 isolate block h-full w-full select-none text-left focus:outline-none"
           aria-label={selectionMode ? `${video.title} を選択` : `${video.title} を開く`}
         >
           {thumbUrl ? (
@@ -477,7 +540,7 @@ function VideoCard({
 
           {selectionMode ? (
             <div
-              className={`absolute inset-0 transition-colors ${
+              className={`absolute inset-0 z-20 transition-colors ${
                 isSelected ? "bg-rose-600/25" : "bg-black/15 group-hover:bg-black/30"
               }`}
             >
@@ -492,7 +555,7 @@ function VideoCard({
               </div>
             </div>
           ) : !showingScrubSprite ? (
-            <div className="absolute inset-0 flex items-center justify-center bg-black/0 transition-colors duration-200 group-hover:bg-black/35">
+            <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/0 transition-colors duration-200 group-hover:bg-black/35">
               <div className="flex h-12 w-12 scale-90 items-center justify-center rounded-full bg-black/80 text-white opacity-0 shadow-xl ring-1 ring-white/20 transition-[transform,opacity] duration-200 group-hover:scale-100 group-hover:opacity-100">
                 <Play className="ml-0.5 h-5 w-5 fill-current" />
               </div>
@@ -503,10 +566,10 @@ function VideoCard({
         {/* Scrub progress indicator bar & timestamp during hover preview */}
         {showingScrubSprite && scrubRatio !== null && (
           <>
-            <div className="pointer-events-none absolute bottom-2 left-2 rounded bg-black/85 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-white">
+            <div className="pointer-events-none absolute bottom-2 left-2 z-10 rounded bg-black/85 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-white">
               {formatDuration(scrubRatio * (video.duration || 0))}
             </div>
-            <div className="pointer-events-none absolute bottom-0 left-0 right-0 h-1.5 bg-black/70">
+            <div className="pointer-events-none absolute bottom-0 left-0 right-0 z-10 h-1.5 bg-black/70">
               <div
                 className="h-full bg-rose-500"
                 style={{ width: `${scrubRatio * 100}%` }}
@@ -517,7 +580,7 @@ function VideoCard({
 
         {/* Top-left quality / series / manga badge */}
         {!selectionMode && (
-          <div className="pointer-events-none absolute left-2 top-2 flex items-center gap-1">
+          <div className="pointer-events-none absolute left-2 top-2 z-10 flex items-center gap-1">
             {isManga && (
               <span className="inline-flex items-center gap-1 rounded bg-black/80 px-1.5 py-0.5 text-[10px] font-semibold tracking-wider text-zinc-100">
                 <BookOpen className="h-2.5 w-2.5" />
@@ -539,7 +602,7 @@ function VideoCard({
 
         {/* Top-right queue, favorite & tag actions */}
         {!selectionMode && (
-          <div className="absolute right-2 top-2 flex items-center gap-1 opacity-100 transition sm:opacity-0 sm:group-hover:opacity-100">
+          <div className="absolute right-2 top-2 z-10 flex items-center gap-1 opacity-100 transition sm:opacity-0 sm:group-hover:opacity-100">
             <button
               type="button"
               onClick={(e) => {
@@ -593,7 +656,7 @@ function VideoCard({
 
         {/* Always-visible tiny heart if favorited */}
         {!selectionMode && isFavorite && (
-          <div className="pointer-events-none absolute right-2 top-2 flex h-6 w-6 items-center justify-center rounded-full bg-rose-600/90 text-white shadow sm:group-hover:opacity-0">
+          <div className="pointer-events-none absolute right-2 top-2 z-10 flex h-6 w-6 items-center justify-center rounded-full bg-rose-600/90 text-white shadow sm:group-hover:opacity-0">
             <Heart className="h-3 w-3 fill-current" />
           </div>
         )}
@@ -616,7 +679,7 @@ function VideoCard({
               e.stopPropagation();
               onSelect(video, effectiveThumbTimeSec);
             }}
-            className={`absolute bottom-2 left-2 inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold transition ${
+            className={`absolute bottom-2 left-2 z-10 inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold transition ${
               isManualThumb
                 ? "bg-emerald-950/90 text-emerald-200 ring-1 ring-emerald-500/40 hover:bg-emerald-900"
                 : isAutoThumb
@@ -632,26 +695,33 @@ function VideoCard({
             }
           >
             <Camera className="h-2.5 w-2.5" />
-            {isManualThumb && <span className="font-sans">変更済み</span>}
-            {isAutoThumb && <span className="font-sans">自動</span>}
+            {thumbPool.length > 1 ? (
+              <span className="font-sans">
+                {safeThumbIdx + 1}/{thumbPool.length}
+              </span>
+            ) : isManualThumb ? (
+              <span className="font-sans">変更済み</span>
+            ) : isAutoThumb ? (
+              <span className="font-sans">自動</span>
+            ) : null}
             <span>{formatDuration(effectiveThumbTimeSec)}</span>
           </button>
         )}
 
         {/* Bottom-right duration OR manga page count badge */}
         {isManga && pageCount > 0 ? (
-          <div className="pointer-events-none absolute bottom-2 right-2 rounded bg-black/85 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-amber-300">
+          <div className="pointer-events-none absolute bottom-2 right-2 z-10 rounded bg-black/85 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-amber-300">
             {pageCount} P
           </div>
         ) : video.duration > 0 ? (
-          <div className="pointer-events-none absolute bottom-2 right-2 rounded bg-black/85 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-white">
+          <div className="pointer-events-none absolute bottom-2 right-2 z-10 rounded bg-black/85 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-white">
             {formatDuration(video.duration)}
           </div>
         ) : null}
 
         {/* Red YouTube-style progress bar */}
         {progressRatio > 1 && (
-          <div className="pointer-events-none absolute bottom-0 left-0 right-0 h-1 bg-zinc-700/80">
+          <div className="pointer-events-none absolute bottom-0 left-0 right-0 z-10 h-1 bg-zinc-700/80">
             <div
               className="h-full bg-rose-500"
               style={{ width: `${progressRatio}%` }}

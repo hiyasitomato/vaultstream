@@ -87,6 +87,13 @@ export interface PlaybackProgress {
   playCount?: number;
 }
 
+export interface VideoThumbnailEntry {
+  fileId: string;
+  timeSec: number;
+  updatedAt: string;
+  autoPicked?: boolean;
+}
+
 export interface VideoUserMeta {
   favorite?: boolean;
   addedGenres?: string[];
@@ -95,6 +102,9 @@ export interface VideoUserMeta {
   thumbnailUpdatedAt?: string;
   /** true when the thumbnail frame was picked automatically (not by the user) */
   thumbnailAutoPicked?: boolean;
+  /** Additional user-saved thumbnails for random card rotation & scene jump */
+  extraThumbnails?: VideoThumbnailEntry[];
+  extraThumbnailsUpdatedAt?: number;
   updatedAt?: number;
 }
 

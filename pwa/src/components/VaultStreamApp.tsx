@@ -150,6 +150,7 @@ import type {
   SyncedVaultUserData,
   VaultConfig,
   VaultVideoItem,
+  VideoThumbnailEntry,
   VideoUserMeta,
   ViewMode,
 } from "@/lib/types";
@@ -1839,6 +1840,81 @@ export default function VaultStreamApp() {
       });
     },
     [updateUserData]
+  );
+
+  const handleExtraThumbnailAdded = useCallback(
+    (videoId: string, entry: VideoThumbnailEntry) => {
+      setThumbVersions((prev) => ({
+        ...prev,
+        [videoId]: (prev[videoId] ?? 0) + 1,
+      }));
+      updateUserData((prev) => {
+        const now = Date.now();
+        const cur = prev.videoMeta[videoId] ?? {};
+        const existing = cur.extraThumbnails ?? [];
+        return {
+          ...prev,
+          videoMeta: {
+            ...prev.videoMeta,
+            [videoId]: {
+              ...cur,
+              extraThumbnails: [...existing, entry],
+              extraThumbnailsUpdatedAt: now,
+              updatedAt: now,
+            },
+          },
+        };
+      });
+    },
+    [updateUserData]
+  );
+
+  const handleExtraThumbnailRemoved = useCallback(
+    (videoId: string, fileId: string) => {
+      setThumbVersions((prev) => ({
+        ...prev,
+        [videoId]: (prev[videoId] ?? 0) + 1,
+      }));
+      updateUserData((prev) => {
+        const now = Date.now();
+        const cur = prev.videoMeta[videoId] ?? {};
+        const nextList = (cur.extraThumbnails ?? []).filter((t) => t.fileId !== fileId);
+        return {
+          ...prev,
+          videoMeta: {
+            ...prev.videoMeta,
+            [videoId]: {
+              ...cur,
+              extraThumbnails: nextList,
+              extraThumbnailsUpdatedAt: now,
+              updatedAt: now,
+            },
+          },
+        };
+      });
+    },
+    [updateUserData]
+  );
+
+  const handleSpriteUpdated = useCallback(
+    (videoId: string, spriteFileId: string) => {
+      setVideos((prev) => {
+        const next = prev.map((v) =>
+          v.id === videoId
+            ? {
+                ...v,
+                spriteFileId,
+                manifest: v.manifest ? { ...v.manifest, spriteFileId } : v.manifest,
+              }
+            : v
+        );
+        if (folderId.trim()) {
+          saveCachedVideoList(folderId.trim(), next);
+        }
+        return next;
+      });
+    },
+    [folderId]
   );
 
   // Sync user-chosen custom thumbnail stamps from user_meta.enc onto all loaded videos
@@ -4954,6 +5030,7 @@ export default function VaultStreamApp() {
                             isInQueue={queueIdSet.has(video.id)}
                             progress={progressMap[video.id]}
                             thumbnailTimeSec={userMetaMap[video.id]?.thumbnailTimeSec}
+                            extraThumbnails={userMetaMap[video.id]?.extraThumbnails}
                             thumbVersion={thumbVersions[video.id] ?? 0}
                             compact
                             portraitCover={categoryTab === "漫画"}
@@ -5011,6 +5088,7 @@ export default function VaultStreamApp() {
                             isInQueue={queueIdSet.has(video.id)}
                             progress={progressMap[video.id]}
                             thumbnailTimeSec={userMetaMap[video.id]?.thumbnailTimeSec}
+                            extraThumbnails={userMetaMap[video.id]?.extraThumbnails}
                             thumbVersion={thumbVersions[video.id] ?? 0}
                             compact
                             linkedItems={crossMedia.linkedById[video.id]}
@@ -5074,6 +5152,7 @@ export default function VaultStreamApp() {
                                 isInQueue={queueIdSet.has(video.id)}
                                 progress={progressMap[video.id]}
                                 thumbnailTimeSec={userMetaMap[video.id]?.thumbnailTimeSec}
+                                extraThumbnails={userMetaMap[video.id]?.extraThumbnails}
                                 thumbVersion={thumbVersions[video.id] ?? 0}
                                 compact
                                 linkedItems={crossMedia.linkedById[video.id]}
@@ -5349,6 +5428,7 @@ export default function VaultStreamApp() {
                         isInQueue={queueIdSet.has(video.id)}
                         progress={progressMap[video.id]}
                         thumbnailTimeSec={userMetaMap[video.id]?.thumbnailTimeSec}
+                        extraThumbnails={userMetaMap[video.id]?.extraThumbnails}
                         thumbVersion={thumbVersions[video.id] ?? 0}
                         portraitCover={categoryTab === "漫画"}
                         selectionMode={selectionMode}
@@ -5386,6 +5466,7 @@ export default function VaultStreamApp() {
                         isInQueue={queueIdSet.has(video.id)}
                         progress={progressMap[video.id]}
                         thumbnailTimeSec={userMetaMap[video.id]?.thumbnailTimeSec}
+                        extraThumbnails={userMetaMap[video.id]?.extraThumbnails}
                         thumbVersion={thumbVersions[video.id] ?? 0}
                         selectionMode={selectionMode}
                         isSelected={selectedVideoIds.has(video.id)}
@@ -5693,6 +5774,9 @@ export default function VaultStreamApp() {
           onClickGenre={handleClickGenreFromCard}
           onProgressUpdated={handleProgressUpdated}
           onThumbnailUpdated={handleThumbnailUpdated}
+          onExtraThumbnailAdded={handleExtraThumbnailAdded}
+          onExtraThumbnailRemoved={handleExtraThumbnailRemoved}
+          onSpriteUpdated={handleSpriteUpdated}
           onAuthExpired={handleAuthExpired}
         />
       )}

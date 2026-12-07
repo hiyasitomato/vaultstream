@@ -20,12 +20,14 @@ import {
   ListPlus,
   Loader2,
   Lock,
+  MapPin,
   Maximize,
   Maximize2,
   Minimize,
   Pause,
   PictureInPicture2,
   Play,
+  Plus,
   Rewind,
   Search,
   Shuffle,
@@ -41,7 +43,9 @@ import {
   ZoomIn,
 } from "lucide-react";
 import {
+  addExtraThumbnailInDrive,
   buildRewrittenHlsPlaylist,
+  deleteExtraThumbnailInDrive,
   driveFetchBlobUrl,
   driveFetchCachedThumbnailUrl,
   EMPTY_STRING_ARRAY,
@@ -53,6 +57,7 @@ import {
   prefetchHlsPlaylist,
   prewarmVideoForInstantPlay,
   setCachedSpriteGrid,
+  updateSpriteInDrive,
   updateThumbnailInDrive,
   type SegmentTimelineEntry,
 } from "@/lib/drive";
@@ -71,6 +76,7 @@ import type {
   CustomGenreDef,
   PlaybackProgress,
   VaultVideoItem,
+  VideoThumbnailEntry,
   VideoUserMeta,
 } from "@/lib/types";
 import VideoCard from "./VideoCard";
@@ -114,6 +120,9 @@ interface VideoPlayerModalProps {
   onClickGenre: (genre: string) => void;
   onProgressUpdated: (videoId: string, progress: PlaybackProgress) => void;
   onThumbnailUpdated: (videoId: string, capturedTimeSec: number, updatedAtIso?: string) => void;
+  onExtraThumbnailAdded?: (videoId: string, entry: VideoThumbnailEntry) => void;
+  onExtraThumbnailRemoved?: (videoId: string, fileId: string) => void;
+  onSpriteUpdated?: (videoId: string, spriteFileId: string) => void;
   onAuthExpired: () => void;
 }
 
@@ -229,6 +238,103 @@ const SmallThumb = memo(function SmallThumb({
   );
 });
 
+const SavedThumbTile = memo(function SavedThumbTile({
+  fileId,
+  modifiedTime,
+  encrypted,
+  accessToken,
+  masterKey,
+  timeSec,
+  label,
+  isPrimary,
+  onJump,
+  onDelete,
+}: {
+  fileId: string;
+  modifiedTime?: string;
+  encrypted: boolean;
+  accessToken: string;
+  masterKey: CryptoKey | null;
+  timeSec: number;
+  label: string;
+  isPrimary: boolean;
+  onJump: () => void;
+  onDelete?: () => void;
+}) {
+  const [url, setUrl] = useState<string | null>(() =>
+    getSyncCachedThumbnailUrl(fileId, encrypted, modifiedTime)
+  );
+
+  useEffect(() => {
+    let active = true;
+    const hit = getSyncCachedThumbnailUrl(fileId, encrypted, modifiedTime);
+    if (hit) {
+      setUrl(hit);
+      return;
+    }
+    driveFetchCachedThumbnailUrl(fileId, accessToken, encrypted, masterKey, modifiedTime, "high")
+      .then((u) => {
+        if (active) setUrl(u);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [fileId, modifiedTime, encrypted, accessToken, masterKey]);
+
+  return (
+    <div className="group/tile relative w-32 shrink-0 overflow-hidden rounded-xl border border-white/15 bg-black">
+      <button
+        type="button"
+        onClick={onJump}
+        className="block w-full text-left focus:outline-none"
+        title={`${formatDuration(timeSec)} へ移動`}
+      >
+        <div className="relative aspect-video w-full overflow-hidden bg-zinc-900">
+          {url ? (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img
+              src={url}
+              alt={label}
+              decoding="async"
+              draggable={false}
+              className="h-full w-full object-cover transition-transform duration-150 group-hover/tile:scale-105"
+            />
+          ) : (
+            <div className="flex h-full w-full items-center justify-center text-zinc-600">
+              <Camera className="h-4 w-4" />
+            </div>
+          )}
+          <span
+            className={`absolute left-1 top-1 rounded px-1 py-0.5 text-[9px] font-bold ${
+              isPrimary ? "bg-emerald-600/90 text-white" : "bg-black/80 text-zinc-200"
+            }`}
+          >
+            {label}
+          </span>
+          <span className="absolute bottom-1 right-1 rounded bg-black/85 px-1 py-0.5 font-mono text-[10px] font-semibold text-white">
+            {formatDuration(timeSec)}
+          </span>
+        </div>
+      </button>
+      {!isPrimary && onDelete && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onDelete();
+          }}
+          className="absolute right-1 top-1 flex h-5 w-5 items-center justify-center rounded-full bg-black/80 text-zinc-300 transition hover:bg-rose-600 hover:text-white"
+          title="このサムネイルを削除"
+          aria-label="サムネイル削除"
+        >
+          <X className="h-3 w-3" />
+        </button>
+      )}
+    </div>
+  );
+});
+
 export default function VideoPlayerModal({
   video,
   allVideos,
@@ -268,6 +374,9 @@ export default function VideoPlayerModal({
   onClickGenre,
   onProgressUpdated,
   onThumbnailUpdated,
+  onExtraThumbnailAdded,
+  onExtraThumbnailRemoved,
+  onSpriteUpdated,
   onAuthExpired,
 }: VideoPlayerModalProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -301,7 +410,13 @@ export default function VideoPlayerModal({
   const [isPseudoFullscreen, setIsPseudoFullscreen] = useState(false);
   const anyFullscreen = isFullscreen || isPseudoFullscreen;
   const [controlsVisible, setControlsVisible] = useState(true);
-  const [currentTimeSec, setCurrentTimeSec] = useState(0);
+  const [currentTimeSec, setCurrentTimeSec] = useState(() =>
+    typeof initialStartTimeSec === "number" &&
+    Number.isFinite(initialStartTimeSec) &&
+    initialStartTimeSec > 0
+      ? initialStartTimeSec
+      : 0
+  );
   const [bufferedRanges, setBufferedRanges] = useState<Array<{ leftPct: number; widthPct: number }>>([]);
   const [durationSec, setDurationSec] = useState(video.duration || 0);
   const playerContainerRef = useRef<HTMLDivElement | null>(null);
@@ -367,6 +482,53 @@ export default function VideoPlayerModal({
   const [zoomWindowCenterSec, setZoomWindowCenterSec] = useState(0);
   const [fineScrubActive, setFineScrubActive] = useState(false);
   const fineScrubAnchorRef = useRef<{ clientX: number; baseRatio: number } | null>(null);
+
+  // Multi-thumbnail manager panel + 1-tap scene jump + in-app 225-frame high-density sprite upgrader!
+  const [thumbPanelOpen, setThumbPanelOpen] = useState(false);
+  const thumbJumpCycleRef = useRef<number>(0);
+  const [spriteUpgradeState, setSpriteUpgradeState] = useState<{
+    running: boolean;
+    done: number;
+    total: number;
+  }>({ running: false, done: 0, total: 225 });
+  const spriteUpgradeAbortRef = useRef(false);
+  const capturedPreviewFramesRef = useRef<Map<number, string>>(new Map());
+  const previewCaptureCanvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  const captureMiniFrameToCache = useCallback((vid: HTMLVideoElement) => {
+    if (vid.readyState < 2 || vid.videoWidth <= 0 || vid.videoHeight <= 0) return;
+    const sec = Math.max(0, Math.round(vid.currentTime));
+    const map = capturedPreviewFramesRef.current;
+    if (map.has(sec)) return;
+    try {
+      let canvas = previewCaptureCanvasRef.current;
+      if (!canvas) {
+        canvas = document.createElement("canvas");
+        canvas.width = 224;
+        canvas.height = 126;
+        previewCaptureCanvasRef.current = canvas;
+      }
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      ctx.fillStyle = "#000";
+      ctx.fillRect(0, 0, 224, 126);
+      const scale = Math.min(224 / vid.videoWidth, 126 / vid.videoHeight);
+      const dw = Math.round(vid.videoWidth * scale);
+      const dh = Math.round(vid.videoHeight * scale);
+      ctx.drawImage(vid, Math.round((224 - dw) / 2), Math.round((126 - dh) / 2), dw, dh);
+      const dataUrl = canvas.toDataURL("image/jpeg", 0.72);
+      if (dataUrl.length > 64) {
+        map.set(sec, dataUrl);
+        while (map.size > 160) {
+          const oldest = map.keys().next().value;
+          if (oldest === undefined) break;
+          map.delete(oldest);
+        }
+      }
+    } catch {
+      // Ignore canvas security/memory errors
+    }
+  }, []);
 
   // Ultra-fine 1-second exact frame preview engine (visible hardware-accelerated 360p <video> inside popup)
   const previewSourceRef = useRef<{ kind: "hls" | "direct"; url: string } | null>(null);
@@ -742,7 +904,13 @@ export default function VideoPlayerModal({
 
   // Reset UI & scrub state ONLY when switching to a different video (never on OAuth token refresh!)
   useEffect(() => {
-    setCurrentTimeSec(0);
+    const startTarget =
+      typeof initialStartTimeSecRef.current === "number" &&
+      Number.isFinite(initialStartTimeSecRef.current) &&
+      initialStartTimeSecRef.current > 0
+        ? initialStartTimeSecRef.current
+        : 0;
+    setCurrentTimeSec(startTarget);
     setBufferedRanges([]);
     setCachedRanges([]);
     setDurationSec(video.duration || 0);
@@ -842,7 +1010,7 @@ export default function VideoPlayerModal({
     masterKey,
   ]);
 
-  // Auto-detect sprite sheet grid dimensions (supports existing 6x6 [960x540] and new 10x10 [1600x900] sprites!)
+  // Auto-detect sprite sheet grid dimensions (supports 6x6 [36], 10x10 [100], 15x15 [225], 16x16 [256], up to 25x25 [625] frames!)
   useEffect(() => {
     if (!spriteUrl) return;
     const cachedGrid = getCachedSpriteGrid(spriteUrl);
@@ -857,7 +1025,7 @@ export default function VideoPlayerModal({
       if (!active || img.naturalWidth <= 0 || img.naturalHeight <= 0) return;
       const cols = Math.max(1, Math.round(img.naturalWidth / 160));
       const rows = Math.max(1, Math.round(img.naturalHeight / 90));
-      if (cols >= 4 && rows >= 4 && cols <= 16 && rows <= 16) {
+      if (cols >= 4 && rows >= 4 && cols <= 25 && rows <= 25) {
         const nextGrid = { cols, rows };
         setCachedSpriteGrid(spriteUrl, nextGrid);
         setSpriteGrid(nextGrid);
@@ -906,6 +1074,9 @@ export default function VideoPlayerModal({
       scrubOriginSecRef.current = null;
       resumeAfterSeekCleanupRef.current?.();
       resumeAfterSeekCleanupRef.current = null;
+      spriteUpgradeAbortRef.current = true;
+      capturedPreviewFramesRef.current.clear();
+      setThumbPanelOpen(false);
       setMiniScrubSec(null);
       if (singleTapTimerRef.current) {
         clearTimeout(singleTapTimerRef.current);
@@ -973,12 +1144,10 @@ export default function VideoPlayerModal({
       setPreviewSyncedSec(null);
     };
 
-    // Never spawn a 2nd full-HD MSE decoder on iPad/mobile or while live-scrubbing the main video!
+    // Never spawn a 2nd full-HD MSE decoder on iPad/mobile (desktop keeps live 1s preview on hover & dwell-drag!)
     if (
       isMiniMode ||
       isConstrainedDevice ||
-      isDraggingSeekRef.current ||
-      isDraggingZoomSeekRef.current ||
       Boolean(swipeScrubState)
     ) {
       pendingPreviewSecRef.current = null;
@@ -1034,6 +1203,7 @@ export default function VideoPlayerModal({
       if (vid.readyState < 2 || vid.videoWidth <= 0 || vid.seeking) return;
       if (!isTimeBuffered(vid, expected)) return;
       if (Math.abs(vid.currentTime - expected) > 1.0) return;
+      captureMiniFrameToCache(vid);
       setPreviewSyncedSec(vid.currentTime);
       if (previewHlsRef.current) {
         previewHlsRef.current.stopLoad();
@@ -1686,8 +1856,8 @@ export default function VideoPlayerModal({
   const controlsVisibleRef = useRef(true);
   const lastUiTimeUpdateRef = useRef(0);
   useEffect(() => {
-    menusOrZoomOpenRef.current = speedMenuOpen || zoomSeekOpen;
-  }, [speedMenuOpen, zoomSeekOpen]);
+    menusOrZoomOpenRef.current = speedMenuOpen || zoomSeekOpen || thumbPanelOpen;
+  }, [speedMenuOpen, zoomSeekOpen, thumbPanelOpen]);
   useEffect(() => {
     controlsVisibleRef.current = controlsVisible;
   }, [controlsVisible]);
@@ -2467,6 +2637,7 @@ export default function VideoPlayerModal({
     if (!el || !Number.isFinite(el.currentTime)) return;
     pendingSeekTargetRef.current = null;
     syncBufferedFromEl(el);
+    captureMiniFrameToCache(el);
     if (!isDraggingSeekRef.current && !isDraggingZoomSeekRef.current) {
       lastUiTimeUpdateRef.current = Date.now();
       setCurrentTimeSec(el.currentTime);
@@ -2524,15 +2695,25 @@ export default function VideoPlayerModal({
   const seekHoverCol = seekHoverFrameIdx % spriteGrid.cols;
   const seekHoverRow = Math.floor(seekHoverFrameIdx / spriteGrid.cols);
   const hoverTargetSec =
-    hoverSeekRatio !== null && durationSec > 0 ? Math.round(hoverSeekRatio * durationSec) : null;
-  const canUseLivePreviewDecoder =
-    !isConstrainedDevice && !isMiniMode && !isDraggingSeekBar && !swipeScrubState;
+    hoverSeekRatio !== null && durationSec > 0 ? Math.round(ratioToTime(hoverSeekRatio)) : null;
+  const cachedHoverFrameUrl = useMemo(() => {
+    if (hoverTargetSec === null) return null;
+    const map = capturedPreviewFramesRef.current;
+    return (
+      map.get(hoverTargetSec) ??
+      map.get(hoverTargetSec - 1) ??
+      map.get(hoverTargetSec + 1) ??
+      null
+    );
+  }, [hoverTargetSec]);
+  const canUseLivePreviewDecoder = !isConstrainedDevice && !isMiniMode && !swipeScrubState;
   const isLivePreviewSynced =
     canUseLivePreviewDecoder &&
     hoverTargetSec !== null &&
     previewSyncedSec !== null &&
     Math.abs(previewSyncedSec - hoverTargetSec) <= 1.0;
-  const showPreviewVisualBox = Boolean(spriteUrl) || canUseLivePreviewDecoder;
+  const showPreviewVisualBox =
+    Boolean(spriteUrl) || Boolean(cachedHoverFrameUrl) || canUseLivePreviewDecoder;
   const scrubDeltaSec =
     isDraggingSeekBar &&
     hoverSeekRatio !== null &&
@@ -2596,6 +2777,41 @@ export default function VideoPlayerModal({
         : 0;
   const isCustomThumbTime =
     typeof thumbnailTimeSec === "number" && Number.isFinite(thumbnailTimeSec);
+  const extraThumbnails = useMemo(
+    () => userMetaMap[video.id]?.extraThumbnails ?? [],
+    [userMetaMap, video.id]
+  );
+  const allThumbEntries = useMemo(() => {
+    const list: Array<{
+      id: string;
+      fileId: string;
+      timeSec: number;
+      modifiedTime?: string;
+      isPrimary: boolean;
+      label: string;
+    }> = [];
+    if (video.thumbnailFileId) {
+      list.push({
+        id: `primary:${video.thumbnailFileId}`,
+        fileId: video.thumbnailFileId,
+        timeSec: effectiveThumbTimeSec,
+        modifiedTime: video.thumbnailModifiedTime,
+        isPrimary: true,
+        label: "メイン",
+      });
+    }
+    extraThumbnails.forEach((et, idx) => {
+      list.push({
+        id: et.fileId,
+        fileId: et.fileId,
+        timeSec: et.timeSec,
+        modifiedTime: et.updatedAt,
+        isPrimary: false,
+        label: `#${idx + 2}`,
+      });
+    });
+    return list;
+  }, [video.thumbnailFileId, video.thumbnailModifiedTime, effectiveThumbTimeSec, extraThumbnails]);
   const thumbMarkerPercent =
     durationSec > 0 ? timeToRatio(effectiveThumbTimeSec) * 100 : null;
 
@@ -2630,45 +2846,53 @@ export default function VideoPlayerModal({
     }
   };
 
-  const handleCaptureThumbnail = async () => {
+  const captureCurrentFrameJpeg = async (): Promise<{
+    jpegBytes: Uint8Array;
+    capturedSec: number;
+  } | null> => {
     const el = videoRef.current;
-    if (!el || !video.thumbnailFileId) return;
+    if (!el) return null;
     if (el.readyState < 2 || el.videoWidth === 0 || el.videoHeight === 0) {
       showToast("動画フレームの読み込み後に押してください");
-      return;
+      return null;
     }
+    const targetWidth = 640;
+    const targetHeight = Math.max(
+      2,
+      Math.round((el.videoHeight / el.videoWidth) * targetWidth)
+    );
+    const canvas = document.createElement("canvas");
+    canvas.width = targetWidth;
+    canvas.height = targetHeight;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("Canvas の初期化に失敗しました");
+    ctx.drawImage(el, 0, 0, targetWidth, targetHeight);
 
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob(resolve, "image/jpeg", 0.86)
+    );
+    if (!blob) throw new Error("フレーム画像の生成に失敗しました");
+    const capturedSec = Math.max(0, Math.round(el.currentTime * 10) / 10);
+    const jpegBytes = new Uint8Array(await blob.arrayBuffer());
+    return { jpegBytes, capturedSec };
+  };
+
+  const handleCaptureThumbnail = async () => {
+    if (!video.thumbnailFileId) return;
     setThumbSaving(true);
     try {
-      const targetWidth = 640;
-      const targetHeight = Math.max(
-        2,
-        Math.round((el.videoHeight / el.videoWidth) * targetWidth)
-      );
-      const canvas = document.createElement("canvas");
-      canvas.width = targetWidth;
-      canvas.height = targetHeight;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) throw new Error("Canvas の初期化に失敗しました");
-      ctx.drawImage(el, 0, 0, targetWidth, targetHeight);
-
-      const blob = await new Promise<Blob | null>((resolve) =>
-        canvas.toBlob(resolve, "image/jpeg", 0.86)
-      );
-      if (!blob) throw new Error("フレーム画像の生成に失敗しました");
-
-      const capturedSec = Math.max(0, Math.round(el.currentTime * 10) / 10);
-      const jpegBytes = new Uint8Array(await blob.arrayBuffer());
+      const cap = await captureCurrentFrameJpeg();
+      if (!cap) return;
       const { url: freshUrl, updatedAt } = await updateThumbnailInDrive(
         video.thumbnailFileId,
-        jpegBytes,
-        accessToken,
+        cap.jpegBytes,
+        accessTokenRef.current,
         Boolean(video.encrypted),
         masterKey
       );
       setPosterUrl(freshUrl);
-      onThumbnailUpdated(video.id, capturedSec, updatedAt);
-      showToast(`${formatDuration(capturedSec)} のシーンをサムネイルに保存しました！`);
+      onThumbnailUpdated(video.id, cap.capturedSec, updatedAt);
+      showToast(`${formatDuration(cap.capturedSec)} のシーンをメインサムネイルに保存しました！`);
     } catch (err) {
       if (err instanceof Error && err.message === "AUTH_EXPIRED") {
         onAuthExpiredRef.current();
@@ -2682,6 +2906,255 @@ export default function VideoPlayerModal({
       );
     } finally {
       setThumbSaving(false);
+    }
+  };
+
+  const handleAddExtraThumbnail = async () => {
+    if (!video.folderId) {
+      showToast("この動画には追加サムネイルを保存できません");
+      return;
+    }
+    if (extraThumbnails.length >= 10) {
+      showToast("追加サムネイルは最大10枚まで登録できます");
+      return;
+    }
+    setThumbSaving(true);
+    try {
+      const cap = await captureCurrentFrameJpeg();
+      if (!cap) return;
+      const { fileId, updatedAt } = await addExtraThumbnailInDrive(
+        video.folderId,
+        cap.jpegBytes,
+        accessTokenRef.current,
+        Boolean(video.encrypted),
+        masterKey
+      );
+      const entry: VideoThumbnailEntry = {
+        fileId,
+        timeSec: cap.capturedSec,
+        updatedAt,
+      };
+      onExtraThumbnailAdded?.(video.id, entry);
+      showToast(
+        `${formatDuration(cap.capturedSec)} を追加サムネイル (#${extraThumbnails.length + 2}) として登録しました！`
+      );
+    } catch (err) {
+      if (err instanceof Error && err.message === "AUTH_EXPIRED") {
+        onAuthExpiredRef.current();
+        return;
+      }
+      showToast(
+        err instanceof Error ? err.message : "追加サムネイルの保存に失敗しました",
+        4000
+      );
+    } finally {
+      setThumbSaving(false);
+    }
+  };
+
+  const handleDeleteExtraThumbnail = async (fileId: string) => {
+    onExtraThumbnailRemoved?.(video.id, fileId);
+    showToast("追加サムネイルを削除しました");
+    await deleteExtraThumbnailInDrive(fileId, accessTokenRef.current).catch(() => undefined);
+  };
+
+  const handleJumpToThumbnailPosition = useCallback(() => {
+    if (allThumbEntries.length === 0) {
+      seekToTime(effectiveThumbTimeSec);
+      showToast(`サムネイル位置 (${formatDuration(effectiveThumbTimeSec)}) へ移動`);
+      return;
+    }
+    if (allThumbEntries.length === 1) {
+      const target = allThumbEntries[0];
+      seekToTime(target.timeSec);
+      showToast(`サムネイル位置 (${formatDuration(target.timeSec)}) へ移動`);
+      return;
+    }
+    const idx = thumbJumpCycleRef.current % allThumbEntries.length;
+    thumbJumpCycleRef.current = idx + 1;
+    const target = allThumbEntries[idx];
+    seekToTime(target.timeSec);
+    showToast(`サムネ ${target.label} (${formatDuration(target.timeSec)}) へ移動`);
+  }, [allThumbEntries, effectiveThumbTimeSec, seekToTime, showToast]);
+
+  // In-app 15x15 (225-frame) High-Density Storyboard Sprite Upgrader!
+  const handleUpgradeSpriteSheet = async () => {
+    if (spriteUpgradeState.running || !video.folderId) return;
+    const srcInfo = previewSourceRef.current;
+    const { start, end, span } = getTimelineBounds();
+    if (!srcInfo || span <= 1) {
+      showToast("動画の読み込み完了後に実行してください");
+      return;
+    }
+
+    const COLS = 15;
+    const ROWS = 15;
+    const TOTAL = COLS * ROWS; // 225 crisp frames!
+    const TILE_W = 160;
+    const TILE_H = 90;
+
+    spriteUpgradeAbortRef.current = false;
+    setSpriteUpgradeState({ running: true, done: 0, total: TOTAL });
+
+    const offVideo = document.createElement("video");
+    offVideo.muted = true;
+    offVideo.playsInline = true;
+    offVideo.preload = "auto";
+    let offHls: Hls | null = null;
+
+    try {
+      const canvas = document.createElement("canvas");
+      canvas.width = COLS * TILE_W;
+      canvas.height = ROWS * TILE_H;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error("Canvas の初期化に失敗しました");
+      ctx.fillStyle = "#000";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      await new Promise<void>((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error("動画の初期化がタイムアウトしました")), 15000);
+        const finish = () => {
+          clearTimeout(timeout);
+          resolve();
+        };
+        if (srcInfo.kind === "hls" && Hls.isSupported()) {
+          offHls = new Hls({
+            enableWorker: false,
+            progressive: false,
+            enableSoftwareAES: false,
+            lowLatencyMode: false,
+            autoStartLoad: false,
+            maxBufferLength: 2,
+            maxMaxBufferLength: 4,
+            backBufferLength: 0,
+            fLoader: createCachedDriveFragmentLoader(accessTokenRef.current, Hls, false),
+            xhrSetup: (xhr, url) => {
+              if (url.startsWith("https://www.googleapis.com/")) {
+                xhr.setRequestHeader("Authorization", `Bearer ${accessTokenRef.current}`);
+              }
+            },
+          });
+          offHls.on(Hls.Events.MANIFEST_PARSED, finish);
+          offHls.on(Hls.Events.ERROR, (_ev, data) => {
+            if (data.fatal) {
+              clearTimeout(timeout);
+              reject(new Error(data.details || "HLS 読み込みエラー"));
+            }
+          });
+          offHls.attachMedia(offVideo);
+          offHls.loadSource(srcInfo.url);
+        } else {
+          offVideo.onloadedmetadata = finish;
+          offVideo.onerror = () => {
+            clearTimeout(timeout);
+            reject(new Error("動画読み込みに失敗しました"));
+          };
+          offVideo.src = srcInfo.url;
+        }
+      });
+
+      const seekAndWait = (targetSec: number): Promise<boolean> =>
+        new Promise((resolve) => {
+          if (spriteUpgradeAbortRef.current) {
+            resolve(false);
+            return;
+          }
+          let settled = false;
+          const done = (ok: boolean) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            offVideo.onseeked = null;
+            offVideo.onloadeddata = null;
+            resolve(ok);
+          };
+          const timer = setTimeout(() => done(offVideo.readyState >= 2), 4500);
+          offVideo.onseeked = () => {
+            if (offVideo.readyState >= 2) done(true);
+            else offVideo.onloadeddata = () => done(true);
+          };
+          try {
+            offVideo.currentTime = targetSec;
+            if (offHls) {
+              offHls.startLoad(targetSec);
+            }
+          } catch {
+            done(false);
+          }
+        });
+
+      for (let i = 0; i < TOTAL; i += 1) {
+        if (spriteUpgradeAbortRef.current) break;
+        const targetSec = Math.min(
+          Math.max(start, end - 0.25),
+          start + ((i + 0.5) / TOTAL) * span
+        );
+        const ok = await seekAndWait(targetSec);
+        if (ok && offVideo.videoWidth > 0 && offVideo.videoHeight > 0) {
+          const col = i % COLS;
+          const row = Math.floor(i / COLS);
+          const ox = col * TILE_W;
+          const oy = row * TILE_H;
+          const scale = Math.min(TILE_W / offVideo.videoWidth, TILE_H / offVideo.videoHeight);
+          const dw = Math.round(offVideo.videoWidth * scale);
+          const dh = Math.round(offVideo.videoHeight * scale);
+          ctx.drawImage(
+            offVideo,
+            ox + Math.round((TILE_W - dw) / 2),
+            oy + Math.round((TILE_H - dh) / 2),
+            dw,
+            dh
+          );
+        }
+        if ((i + 1) % 3 === 0 || i === TOTAL - 1) {
+          setSpriteUpgradeState({ running: true, done: i + 1, total: TOTAL });
+        }
+      }
+
+      if (spriteUpgradeAbortRef.current) {
+        showToast("高精細シークプレビューの作成を中断しました");
+        return;
+      }
+
+      const blob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob(resolve, "image/jpeg", 0.78)
+      );
+      if (!blob) throw new Error("スプライト画像の生成に失敗しました");
+      const jpegBytes = new Uint8Array(await blob.arrayBuffer());
+      const { fileId, url } = await updateSpriteInDrive(
+        video.folderId,
+        video.spriteFileId,
+        jpegBytes,
+        accessTokenRef.current,
+        Boolean(video.encrypted),
+        masterKey
+      );
+      const nextGrid = { cols: COLS, rows: ROWS };
+      setCachedSpriteGrid(url, nextGrid);
+      setSpriteGrid(nextGrid);
+      setSpriteUrl(url);
+      onSpriteUpdated?.(video.id, fileId);
+      showToast(`シークプレビューを ${TOTAL} 枚（15×15）へ高画質化しました！`, 4000);
+    } catch (err) {
+      if (err instanceof Error && err.message === "AUTH_EXPIRED") {
+        onAuthExpiredRef.current();
+        return;
+      }
+      showToast(
+        err instanceof Error ? err.message : "高精細スプライトの作成に失敗しました",
+        4000
+      );
+    } finally {
+      const hlsToDestroy = offHls as Hls | null;
+      if (hlsToDestroy) {
+        hlsToDestroy.destroy();
+      }
+      offVideo.onseeked = null;
+      offVideo.onloadeddata = null;
+      offVideo.onloadedmetadata = null;
+      offVideo.removeAttribute("src");
+      offVideo.load();
+      setSpriteUpgradeState((prev) => ({ ...prev, running: false }));
     }
   };
 
@@ -2821,6 +3294,7 @@ export default function VideoPlayerModal({
                   isInQueue={queueIdSet.has(item.id)}
                   progress={progressMap[item.id]}
                   thumbnailTimeSec={userMetaMap[item.id]?.thumbnailTimeSec}
+                  extraThumbnails={userMetaMap[item.id]?.extraThumbnails}
                   thumbVersion={thumbVersions[item.id] ?? 0}
                   onSelect={onSelectVideo}
                   onAddToQueue={onAddToQueue}
@@ -3339,11 +3813,123 @@ export default function VideoPlayerModal({
                     isPaused ||
                     hoverSeekRatio !== null ||
                     zoomSeekOpen ||
+                    thumbPanelOpen ||
                     speedMenuOpen
                       ? "opacity-100"
                       : "pointer-events-none opacity-0"
                   }`}
                 >
+                  {/* Multi-Thumbnail Scene Jump & High-Density Sprite Manager Panel */}
+                  {thumbPanelOpen && (
+                    <div className="mb-2.5 rounded-2xl border border-white/15 bg-zinc-950/95 p-3 shadow-2xl">
+                      <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="flex items-center gap-1.5">
+                          <Camera className="h-3.5 w-3.5 text-emerald-400" />
+                          <span className="font-bold text-white">
+                            サムネイル＆シーン登録 ({allThumbEntries.length}枚)
+                          </span>
+                          <span className="hidden text-[10px] text-zinc-400 sm:inline">
+                            複数登録でホーム画面がランダム切替・タップでその位置へジャンプ
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={handleAddExtraThumbnail}
+                            disabled={thumbSaving || loading || !video.folderId}
+                            className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-40"
+                          >
+                            {thumbSaving ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <Plus className="h-3 w-3" />
+                            )}
+                            <span>今のシーンを追加</span>
+                          </button>
+                          {video.thumbnailFileId && (
+                            <button
+                              type="button"
+                              onClick={handleCaptureThumbnail}
+                              disabled={thumbSaving || loading}
+                              className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/10 px-2 py-1 text-[11px] font-medium text-zinc-100 transition hover:bg-white/20 disabled:opacity-40"
+                            >
+                              <Camera className="h-3 w-3" />
+                              <span>メインを上書き</span>
+                            </button>
+                          )}
+                          {video.folderId && spriteTotalFrames < 144 && (
+                            spriteUpgradeState.running ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  spriteUpgradeAbortRef.current = true;
+                                }}
+                                className="inline-flex items-center gap-1 rounded-lg border border-amber-400/50 bg-amber-950/80 px-2 py-1 font-mono text-[10px] font-semibold text-amber-200 hover:bg-amber-900"
+                              >
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                                <span>
+                                  {spriteUpgradeState.done}/{spriteUpgradeState.total} 停止
+                                </span>
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={handleUpgradeSpriteSheet}
+                                disabled={loading}
+                                className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-950/70 px-2 py-1 text-[11px] font-semibold text-sky-200 transition hover:bg-sky-900 disabled:opacity-40"
+                                title="シークバーのプレビュー枚数を現在の枚数から225枚(15×15)へ高精細化します"
+                              >
+                                <Sparkles className="h-3 w-3" />
+                                <span>プレビュー{spriteTotalFrames}→225枚</span>
+                              </button>
+                            )
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setThumbPanelOpen(false)}
+                            className="rounded-full p-1 text-zinc-400 hover:bg-white/10 hover:text-white"
+                            aria-label="サムネ管理を閉じる"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      {allThumbEntries.length > 0 ? (
+                        <div className="no-scrollbar flex items-center gap-2 overflow-x-auto pb-1">
+                          {allThumbEntries.map((entry) => (
+                            <SavedThumbTile
+                              key={entry.id}
+                              fileId={entry.fileId}
+                              modifiedTime={entry.modifiedTime}
+                              encrypted={Boolean(video.encrypted)}
+                              accessToken={accessToken}
+                              masterKey={masterKey}
+                              timeSec={entry.timeSec}
+                              label={entry.label}
+                              isPrimary={entry.isPrimary}
+                              onJump={() => {
+                                seekToTime(entry.timeSec);
+                                showToast(
+                                  `サムネ ${entry.label} (${formatDuration(entry.timeSec)}) へ移動`
+                                );
+                                bumpControlsVisibility();
+                              }}
+                              onDelete={
+                                entry.isPrimary
+                                  ? undefined
+                                  : () => handleDeleteExtraThumbnail(entry.fileId)
+                              }
+                            />
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="text-[11px] text-zinc-400">
+                          「今のシーンを追加」で複数のサムネイルを登録できます。
+                        </p>
+                      )}
+                    </div>
+                  )}
                   {/* Precision Zoomed Seekbar Panel (+/-15s / +/-30s / +/-60s with 1-second tick marks & locked window!) */}
                   {zoomSeekOpen && durationSec > 0 && (() => {
                     const half = zoomHalfWindowSec;
@@ -3734,7 +4320,7 @@ export default function VideoPlayerModal({
                     <div
                       aria-hidden={hoverSeekRatio === null || durationSec <= 0}
                       className={`pointer-events-none absolute z-30 -translate-x-1/2 overflow-hidden rounded-xl border border-white/25 bg-zinc-950 shadow-2xl shadow-black transition-opacity duration-75 ${
-                        zoomSeekOpen ? "bottom-36 sm:bottom-32" : "bottom-9"
+                        zoomSeekOpen || thumbPanelOpen ? "bottom-44 sm:bottom-40" : "bottom-9"
                       } ${
                         hoverSeekRatio !== null && durationSec > 0 ? "opacity-100" : "opacity-0"
                       }`}
@@ -3754,6 +4340,15 @@ export default function VideoPlayerModal({
                                 backgroundSize: `${spriteGrid.cols * 100}% ${spriteGrid.rows * 100}%`,
                                 backgroundPosition: `${(seekHoverCol / Math.max(1, spriteGrid.cols - 1)) * 100}% ${(seekHoverRow / Math.max(1, spriteGrid.rows - 1)) * 100}%`,
                               }}
+                            />
+                          )}
+                          {cachedHoverFrameUrl && !isLivePreviewSynced && (
+                            // eslint-disable-next-line @next/next/no-img-element
+                            <img
+                              src={cachedHoverFrameUrl}
+                              alt=""
+                              aria-hidden="true"
+                              className="absolute inset-0 z-[5] h-full w-full bg-black object-contain"
                             />
                           )}
                           {!isConstrainedDevice && (
@@ -3826,18 +4421,25 @@ export default function VideoPlayerModal({
                       />
                     </div>
 
-                    {/* Thumbnail scene timestamp tick marker on seek bar */}
-                    {thumbMarkerPercent !== null && (
-                      <div
-                        className={`pointer-events-none absolute top-1/2 h-2.5 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full ${
-                          isCustomThumbTime
-                            ? "bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.9)]"
-                            : "bg-emerald-300/70"
-                        }`}
-                        style={{ left: `${thumbMarkerPercent}%` }}
-                        title={`サムネイルの位置: ${formatDuration(effectiveThumbTimeSec)}`}
-                      />
-                    )}
+                    {/* Thumbnail scene timestamp tick markers on seek bar (primary + all extra thumbnails!) */}
+                    {durationSec > 0 &&
+                      allThumbEntries.map((entry) => {
+                        const pct = timeToRatio(entry.timeSec) * 100;
+                        return (
+                          <div
+                            key={`tm-${entry.id}`}
+                            className={`pointer-events-none absolute top-1/2 h-2.5 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full ${
+                              entry.isPrimary
+                                ? isCustomThumbTime
+                                  ? "bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.9)]"
+                                  : "bg-emerald-300/75"
+                                : "bg-sky-400 shadow-[0_0_6px_rgba(56,189,248,0.85)]"
+                            }`}
+                            style={{ left: `${pct}%` }}
+                            title={`サムネ ${entry.label}: ${formatDuration(entry.timeSec)}`}
+                          />
+                        );
+                      })}
 
                     {/* Playhead dot (single-writer DOM position; always subtly visible on iPad/touch!) */}
                     <div
@@ -3953,6 +4555,7 @@ export default function VideoPlayerModal({
                       <button
                         type="button"
                         onClick={() => {
+                          setThumbPanelOpen(false);
                           setZoomSeekOpen((prev) => {
                             const next = !prev;
                             if (next) {
@@ -3970,27 +4573,60 @@ export default function VideoPlayerModal({
                         title="シークバーを拡大して1秒単位で細かく操作"
                       >
                         <ZoomIn className="h-3.5 w-3.5" />
-                        <span>拡大シーク</span>
+                        <span className="hidden sm:inline">拡大シーク</span>
                       </button>
+
+                      {/* 1-Tap Jump to Thumbnail Scene Position! */}
+                      {durationSec > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            handleJumpToThumbnailPosition();
+                            bumpControlsVisibility();
+                          }}
+                          className="inline-flex h-7 items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-950/70 px-2 font-mono text-[11px] font-semibold text-emerald-200 transition hover:bg-emerald-900/90 active:scale-95"
+                          title={
+                            allThumbEntries.length > 1
+                              ? `登録済みサムネ (${allThumbEntries.length}枚) の位置へ順番にジャンプ`
+                              : `サムネイルの位置 (${formatDuration(effectiveThumbTimeSec)}) へジャンプ`
+                          }
+                          aria-label="サムネイル位置へジャンプ"
+                        >
+                          <MapPin className="h-3 w-3 shrink-0" />
+                          <span className="font-sans hidden sm:inline">サムネ位置</span>
+                          <span>{formatDuration(effectiveThumbTimeSec)}</span>
+                        </button>
+                      )}
                     </div>
 
                     <div className="relative flex items-center gap-1 sm:gap-1.5">
-                      {video.thumbnailFileId && (
+                      {(video.thumbnailFileId || video.folderId) && (
                         <button
                           type="button"
-                          onClick={handleCaptureThumbnail}
-                          disabled={thumbSaving || loading}
-                          className="inline-flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium text-emerald-300 transition hover:bg-white/15 disabled:opacity-40"
-                          title="いま表示中のシーンをサムネイルに設定"
+                          onClick={() => {
+                            setZoomSeekOpen(false);
+                            setThumbPanelOpen((prev) => !prev);
+                            bumpControlsVisibility();
+                          }}
+                          className={`inline-flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium transition ${
+                            thumbPanelOpen
+                              ? "bg-emerald-600/90 text-white"
+                              : "text-emerald-300 hover:bg-white/15"
+                          }`}
+                          title="サムネイルの複数追加・管理・プレビュー枚数UP"
+                          aria-label="サムネイル管理・追加"
                         >
-                          {thumbSaving ? (
+                          {thumbSaving || spriteUpgradeState.running ? (
                             <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : notice?.includes("サムネイルに保存") ? (
-                            <Check className="h-3.5 w-3.5" />
                           ) : (
                             <Camera className="h-4 w-4" />
                           )}
                           <span className="hidden md:inline">サムネ</span>
+                          {allThumbEntries.length > 1 && (
+                            <span className="rounded bg-black/40 px-1 font-mono text-[10px]">
+                              {allThumbEntries.length}
+                            </span>
+                          )}
                         </button>
                       )}
 

@@ -814,6 +814,123 @@ export async function updateThumbnailInDrive(
   return { url: freshUrl, updatedAt: stamp };
 }
 
+/**
+ * Upload an additional encrypted (or plaintext) thumbnail into a video's Drive folder
+ * for multi-thumbnail random rotation & scene-jump markers.
+ */
+export async function addExtraThumbnailInDrive(
+  videoFolderId: string,
+  jpegBytes: Uint8Array,
+  accessToken: string,
+  encrypted: boolean,
+  masterKey: CryptoKey | null
+): Promise<{ fileId: string; url: string; updatedAt: string }> {
+  let uploadBytes: Uint8Array = jpegBytes;
+  if (encrypted) {
+    if (!masterKey) {
+      throw new Error("暗号化鍵がありません");
+    }
+    uploadBytes = await encryptAesGcmBytes(jpegBytes, masterKey);
+  }
+
+  const stamp = new Date().toISOString();
+  const fileName = encrypted ? `t_alt_${Date.now()}.enc` : `thumb_alt_${Date.now()}.jpg`;
+  const fileId = await uploadOrUpdateBinaryFile(
+    videoFolderId,
+    fileName,
+    uploadBytes,
+    accessToken,
+    null
+  );
+
+  await putCachedThumbBytes(fileId, uploadBytes, stamp);
+
+  const jpegBuffer = jpegBytes.buffer.slice(
+    jpegBytes.byteOffset,
+    jpegBytes.byteOffset + jpegBytes.byteLength
+  ) as ArrayBuffer;
+  const freshUrl = URL.createObjectURL(new Blob([jpegBuffer], { type: "image/jpeg" }));
+  const stampedKey = makeThumbCacheKey(fileId, encrypted, stamp);
+  const baseKey = makeThumbCacheKey(fileId, encrypted, "");
+  thumbCache.set(stampedKey, Promise.resolve(freshUrl));
+  thumbResolvedUrls.set(stampedKey, freshUrl);
+  thumbCache.set(baseKey, Promise.resolve(freshUrl));
+  thumbResolvedUrls.set(baseKey, freshUrl);
+  return { fileId, url: freshUrl, updatedAt: stamp };
+}
+
+export async function deleteExtraThumbnailInDrive(
+  fileId: string,
+  accessToken: string
+): Promise<void> {
+  if (!fileId) return;
+  await trashDriveEntry(fileId, accessToken).catch(() => undefined);
+  const prefix = `${fileId}:`;
+  for (const [k, oldPromise] of Array.from(thumbCache.entries())) {
+    if (k.startsWith(prefix)) {
+      oldPromise.then((oldUrl) => URL.revokeObjectURL(oldUrl)).catch(() => undefined);
+      thumbCache.delete(k);
+      thumbResolvedUrls.delete(k);
+    }
+  }
+}
+
+/**
+ * Upload or replace a video's storyboard sprite sheet (s.enc / sprite.jpg) in Drive
+ * and immediately refresh both IndexedDB & in-memory blob caches.
+ */
+export async function updateSpriteInDrive(
+  videoFolderId: string,
+  existingSpriteFileId: string | undefined,
+  jpegBytes: Uint8Array,
+  accessToken: string,
+  encrypted: boolean,
+  masterKey: CryptoKey | null
+): Promise<{ fileId: string; url: string }> {
+  let uploadBytes: Uint8Array = jpegBytes;
+  if (encrypted) {
+    if (!masterKey) {
+      throw new Error("暗号化鍵がありません");
+    }
+    uploadBytes = await encryptAesGcmBytes(jpegBytes, masterKey);
+  }
+
+  const fileName = encrypted ? "s.enc" : "sprite.jpg";
+  const fileId = await uploadOrUpdateBinaryFile(
+    videoFolderId,
+    fileName,
+    uploadBytes,
+    accessToken,
+    existingSpriteFileId ?? null
+  );
+
+  await putCachedThumbBytes(fileId, uploadBytes, "");
+
+  const prefix = `${fileId}:`;
+  for (const [k, oldPromise] of Array.from(thumbCache.entries())) {
+    if (k.startsWith(prefix)) {
+      oldPromise
+        .then((oldUrl) => {
+          spriteGridCache.delete(oldUrl);
+          URL.revokeObjectURL(oldUrl);
+        })
+        .catch(() => undefined);
+      thumbCache.delete(k);
+      thumbResolvedUrls.delete(k);
+    }
+  }
+
+  const jpegBuffer = jpegBytes.buffer.slice(
+    jpegBytes.byteOffset,
+    jpegBytes.byteOffset + jpegBytes.byteLength
+  ) as ArrayBuffer;
+  const freshUrl = URL.createObjectURL(new Blob([jpegBuffer], { type: "image/jpeg" }));
+  const baseKey = makeThumbCacheKey(fileId, encrypted, "");
+  thumbCache.set(baseKey, Promise.resolve(freshUrl));
+  thumbResolvedUrls.set(baseKey, freshUrl);
+  return { fileId, url: freshUrl };
+}
+
 export async function driveFetchBlobUrl(
   fileId: string,
   accessToken: string,

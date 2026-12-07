@@ -148,9 +148,23 @@ class GdriveCliUploader:
     """Uploads files via an authenticated `gdrive` CLI when available."""
 
     def __init__(self) -> None:
-        gdrive_bin = shutil.which("gdrive")
+        gdrive_bin = os.environ.get("GDRIVE_BIN") or shutil.which("gdrive")
         if not gdrive_bin:
-            raise RuntimeError("`gdrive` CLI が PATH に見つかりませんでした。")
+            plugin_bin_dir = (
+                Path.home() / ".gemini" / "antigravity" / "plugin_data" / "gdrive" / "bin"
+            )
+            if plugin_bin_dir.exists():
+                candidates = sorted(
+                    plugin_bin_dir.glob("gdrive*.exe"),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+                if candidates:
+                    gdrive_bin = str(candidates[0])
+        if not gdrive_bin:
+            raise RuntimeError(
+                "`gdrive` CLI が見つかりませんでした。PATH に追加するか環境変数 GDRIVE_BIN を設定してください。"
+            )
         self.gdrive_bin = gdrive_bin
 
     @staticmethod
@@ -210,7 +224,7 @@ class GdriveCliUploader:
         return self._extract_id(proc.stdout)
 
     def find_file_in_folder(self, name: str, parent_id: str) -> Optional[str]:
-        cmd = [self.gdrive_bin, "readonly", "ls", parent_id, "--max", "200", "--json"]
+        cmd = [self.gdrive_bin, "readonly", "ls", parent_id, "--max", "2000", "--json"]
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False, encoding="utf-8")
         if proc.returncode != 0:
             return None
@@ -356,12 +370,13 @@ def generate_thumbnail(input_path: Path, output_path: Path, duration: float) -> 
 
 def generate_sprite_sheet(input_path: Path, output_path: Path, duration: float) -> bool:
     safe_dur = max(duration, 1.0)
-    fps_val = 100.0 / safe_dur
+    # High-density 16x16 = 256 frames (every ~5.6s on a 24-min video!)
+    fps_val = 256.0 / safe_dur
     vf = (
         f"fps={fps_val:.6f},"
         "scale=160:90:force_original_aspect_ratio=decrease,"
         "pad=160:90:(ow-iw)/2:(oh-ih)/2:black,"
-        "tile=10x10"
+        "tile=16x16"
     )
     cmd = [
         "ffmpeg",
@@ -373,7 +388,7 @@ def generate_sprite_sheet(input_path: Path, output_path: Path, duration: float) 
         "-frames:v",
         "1",
         "-q:v",
-        "5",
+        "6",
         str(output_path),
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
@@ -504,6 +519,11 @@ def process_single_video(
     delete_source: bool,
 ) -> Dict[str, str]:
     encrypted = master_key is not None
+    if uploader is not None and not encrypted and not dry_run:
+        # Hard guard: never put plaintext media on Google Drive.
+        raise RuntimeError(
+            "平文アップロードは禁止されています。E2EE パスワード（--password / VAULT_PASSWORD）を指定してください。"
+        )
     meta = probe_video(input_path)
     duration = float(meta["duration"])
     width = int(meta["width"])
@@ -600,12 +620,10 @@ def process_single_video(
             print("  [DRY-RUN] アップロードをスキップしました。", flush=True)
             return {"status": "dry-run"}
 
-        if encrypted:
-            # Fully anonymized random hex folder name on Google Drive
-            folder_name = secrets.token_hex(8)
-        else:
-            timestamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d_%H%M%S")
-            folder_name = f"{sanitize_folder_name(title)}_{timestamp}"
+        # Always use an anonymized random hex folder name on Google Drive.
+        # Drive-visible names must never be derived from the video title, since
+        # plaintext metadata is exactly what triggers provider-side detection.
+        folder_name = secrets.token_hex(8)
 
         video_folder_id = uploader.create_folder(folder_name, folder_id)
 
@@ -783,6 +801,14 @@ def main() -> int:
     passphrase = args.password
     if args.prompt_password and not passphrase:
         passphrase = getpass.getpass("VaultStream マスターパスワード: ")
+
+    if not args.dry_run and not passphrase:
+        print(
+            "[ERROR] E2EE パスワードが未指定です。平文アップロードは禁止されています。"
+            " --password か環境変数 VAULT_PASSWORD を設定してください。",
+            file=sys.stderr,
+        )
+        return 1
 
     copy_mode = "copy" if args.copy_streams else ("auto" if args.auto_copy else "reencode")
 

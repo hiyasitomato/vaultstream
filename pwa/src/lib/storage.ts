@@ -455,12 +455,31 @@ export function mergeSyncedUserData(
             : secondary;
     }
 
+    // Merge extraThumbnails independently by extraThumbnailsUpdatedAt (or union fallback if unset)
+    const lExtraTs = lMeta.extraThumbnailsUpdatedAt ?? 0;
+    const rExtraTs = rMeta.extraThumbnailsUpdatedAt ?? 0;
+    let mergedExtraThumbs = lMeta.extraThumbnails;
+    let mergedExtraTs = lExtraTs || rExtraTs || undefined;
+    if (lExtraTs > 0 || rExtraTs > 0) {
+      if (rExtraTs > lExtraTs) {
+        mergedExtraThumbs = rMeta.extraThumbnails;
+        mergedExtraTs = rExtraTs;
+      } else {
+        mergedExtraThumbs = lMeta.extraThumbnails;
+        mergedExtraTs = lExtraTs;
+      }
+    } else if (rMeta.extraThumbnails && rMeta.extraThumbnails.length > 0 && !lMeta.extraThumbnails?.length) {
+      mergedExtraThumbs = rMeta.extraThumbnails;
+    }
+
     const mergedEntry: VideoUserMeta = {
       ...primary,
       thumbnailTimeSec: thumbSource.thumbnailTimeSec ?? secondary.thumbnailTimeSec,
       thumbnailUpdatedAt: thumbSource.thumbnailUpdatedAt ?? secondary.thumbnailUpdatedAt,
       thumbnailAutoPicked:
         thumbSource.thumbnailAutoPicked ?? secondary.thumbnailAutoPicked ?? undefined,
+      extraThumbnails: mergedExtraThumbs,
+      extraThumbnailsUpdatedAt: mergedExtraTs,
       updatedAt: Math.max(lTs, rTs) || undefined,
     };
 
@@ -468,6 +487,8 @@ export function mergeSyncedUserData(
       pickLocal &&
       mergedEntry.thumbnailTimeSec === lMeta.thumbnailTimeSec &&
       mergedEntry.thumbnailUpdatedAt === lMeta.thumbnailUpdatedAt &&
+      mergedEntry.extraThumbnails === lMeta.extraThumbnails &&
+      mergedEntry.extraThumbnailsUpdatedAt === lMeta.extraThumbnailsUpdatedAt &&
       mergedEntry.updatedAt === lMeta.updatedAt
     ) {
       mergedVideoMeta[vid] = lMeta;

@@ -11,7 +11,12 @@ import {
 } from "@/lib/drive";
 import { getContentGenresOnly, getGenreStyle } from "@/lib/genres";
 import { observeElementOnce } from "@/lib/sharedObserver";
-import type { CustomGenreDef, PlaybackProgress, VaultVideoItem } from "@/lib/types";
+import type {
+  CustomGenreDef,
+  PlaybackProgress,
+  VaultVideoItem,
+  VideoThumbnailEntry,
+} from "@/lib/types";
 
 const ROW_DATE_FORMATTER = new Intl.DateTimeFormat("ja-JP", {
   year: "numeric",
@@ -35,6 +40,7 @@ interface VideoListRowProps {
   progress?: PlaybackProgress;
   thumbnailTimeSec?: number;
   thumbnailAutoPicked?: boolean;
+  extraThumbnails?: VideoThumbnailEntry[];
   thumbVersion?: number;
   selectionMode?: boolean;
   isSelected?: boolean;
@@ -59,6 +65,7 @@ function VideoListRow({
   progress,
   thumbnailTimeSec,
   thumbnailAutoPicked = false,
+  extraThumbnails,
   thumbVersion = 0,
   selectionMode = false,
   isSelected = false,
@@ -73,16 +80,62 @@ function VideoListRow({
 }: VideoListRowProps) {
   const rowRef = useRef<HTMLDivElement | null>(null);
   const isVisibleNowRef = useRef(false);
-  const initialThumbUrl = getSyncCachedThumbnailUrl(
-    video.thumbnailFileId,
-    Boolean(video.encrypted),
-    video.thumbnailModifiedTime
+  const primaryThumbTimeSec =
+    typeof thumbnailTimeSec === "number" && Number.isFinite(thumbnailTimeSec)
+      ? thumbnailTimeSec
+      : video.duration > 2
+        ? Math.min(Math.max(video.duration * 0.1, 1), 15)
+        : 0;
+  const thumbPool = useMemo(() => {
+    const list: Array<{ fileId: string; modifiedTime?: string; timeSec: number }> = [];
+    if (video.thumbnailFileId) {
+      list.push({
+        fileId: video.thumbnailFileId,
+        modifiedTime: video.thumbnailModifiedTime,
+        timeSec: primaryThumbTimeSec,
+      });
+    }
+    if (extraThumbnails && extraThumbnails.length > 0) {
+      for (const et of extraThumbnails) {
+        if (et?.fileId) {
+          list.push({ fileId: et.fileId, modifiedTime: et.updatedAt, timeSec: et.timeSec });
+        }
+      }
+    }
+    return list;
+  }, [video.thumbnailFileId, video.thumbnailModifiedTime, primaryThumbTimeSec, extraThumbnails]);
+  const [activeThumbIdx, setActiveThumbIdx] = useState<number>(() =>
+    thumbPool.length > 1 ? Math.floor(Math.random() * thumbPool.length) : 0
   );
+  const safeThumbIdx = thumbPool.length > 0 ? activeThumbIdx % thumbPool.length : 0;
+  const activeThumb = thumbPool[safeThumbIdx] ?? null;
+
+  const initialThumbUrl = activeThumb
+    ? getSyncCachedThumbnailUrl(
+        activeThumb.fileId,
+        Boolean(video.encrypted),
+        activeThumb.modifiedTime
+      )
+    : null;
   const [inView, setInView] = useState(() => Boolean(initialThumbUrl));
   const [thumbUrl, setThumbUrl] = useState<string | null>(() => initialThumbUrl);
 
   useEffect(() => {
-    if (thumbUrl || !video.thumbnailFileId) return;
+    if (thumbPool.length <= 1 || !inView) return;
+    const intervalMs = 8000 + Math.floor(Math.random() * 5000);
+    const id = setInterval(() => {
+      if (document.visibilityState === "hidden") return;
+      setActiveThumbIdx((prev) => {
+        let next = Math.floor(Math.random() * thumbPool.length);
+        if (next === prev % thumbPool.length) next = (next + 1) % thumbPool.length;
+        return next;
+      });
+    }, intervalMs);
+    return () => clearInterval(id);
+  }, [thumbPool.length, inView]);
+
+  useEffect(() => {
+    if ((thumbUrl && thumbPool.length <= 1) || !activeThumb) return;
     const el = rowRef.current;
     if (!el) return;
     const unsubPreload = observeElementOnce(el, () => setInView(true), "1400px 200px");
@@ -98,18 +151,18 @@ function VideoListRow({
       unsubPreload();
       unsubVisible();
     };
-  }, [thumbUrl, video.thumbnailFileId]);
+  }, [thumbUrl, thumbPool.length, activeThumb]);
 
   useEffect(() => {
     let active = true;
-    if (!video.thumbnailFileId) {
+    if (!activeThumb) {
       setThumbUrl(null);
       return;
     }
     const syncHit = getSyncCachedThumbnailUrl(
-      video.thumbnailFileId,
+      activeThumb.fileId,
       Boolean(video.encrypted),
-      video.thumbnailModifiedTime
+      activeThumb.modifiedTime
     );
     if (syncHit) {
       setThumbUrl(syncHit);
@@ -118,26 +171,25 @@ function VideoListRow({
     if (!inView) return;
 
     driveFetchCachedThumbnailUrl(
-      video.thumbnailFileId,
+      activeThumb.fileId,
       accessToken,
       Boolean(video.encrypted),
       masterKey,
-      video.thumbnailModifiedTime,
+      activeThumb.modifiedTime,
       isVisibleNowRef.current ? "high" : "normal"
     )
       .then((url) => {
         if (active) setThumbUrl(url);
       })
       .catch(() => {
-        if (active) setThumbUrl(null);
+        if (active) setThumbUrl((prev) => prev ?? null);
       });
     return () => {
       active = false;
     };
   }, [
     inView,
-    video.thumbnailFileId,
-    video.thumbnailModifiedTime,
+    activeThumb,
     video.encrypted,
     accessToken,
     masterKey,
@@ -160,14 +212,9 @@ function VideoListRow({
 
   const contentGenres = useMemo(() => getContentGenresOnly(genres), [genres]);
 
-  const effectiveThumbTimeSec =
-    typeof thumbnailTimeSec === "number" && Number.isFinite(thumbnailTimeSec)
-      ? thumbnailTimeSec
-      : video.duration > 2
-        ? Math.min(Math.max(video.duration * 0.1, 1), 15)
-        : 0;
+  const effectiveThumbTimeSec = activeThumb ? activeThumb.timeSec : primaryThumbTimeSec;
   const isCustomThumbTime =
-    typeof thumbnailTimeSec === "number" && Number.isFinite(thumbnailTimeSec);
+    safeThumbIdx > 0 || (typeof thumbnailTimeSec === "number" && Number.isFinite(thumbnailTimeSec));
 
   const getResumeSec = () =>
     progress &&
@@ -234,7 +281,7 @@ function VideoListRow({
               ).catch(() => undefined);
             }
           }}
-          className="absolute inset-0 block h-full w-full"
+          className="absolute inset-0 z-0 isolate block h-full w-full"
         >
           {thumbUrl ? (
             <div className="absolute inset-0 overflow-hidden bg-gradient-to-br from-zinc-900 to-[#060609]">
@@ -271,7 +318,7 @@ function VideoListRow({
             </div>
           )}
           {!selectionMode && (
-            <div className="absolute inset-0 flex items-center justify-center bg-black/0 transition group-hover:bg-black/35">
+            <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/0 transition group-hover:bg-black/35">
               <Play className="h-6 w-6 fill-current text-white opacity-0 transition group-hover:opacity-100" />
             </div>
           )}
@@ -293,7 +340,7 @@ function VideoListRow({
               e.stopPropagation();
               onSelect(video, effectiveThumbTimeSec);
             }}
-            className={`absolute bottom-1 left-1 inline-flex items-center gap-0.5 rounded px-1 py-0.5 font-mono text-[9px] font-semibold transition ${
+            className={`absolute bottom-1 left-1 z-10 inline-flex items-center gap-0.5 rounded px-1 py-0.5 font-mono text-[9px] font-semibold transition ${
               isCustomThumbTime && !thumbnailAutoPicked
                 ? "bg-emerald-950/90 text-emerald-200 ring-1 ring-emerald-500/40 hover:bg-emerald-900"
                 : isCustomThumbTime && thumbnailAutoPicked
@@ -313,16 +360,16 @@ function VideoListRow({
           </button>
         )}
         {video.kind === "manga" ? (
-          <span className="pointer-events-none absolute bottom-1 right-1 rounded bg-black/85 px-1 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
+          <span className="pointer-events-none absolute bottom-1 right-1 z-10 rounded bg-black/85 px-1 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
             {video.pageCount ?? video.manifest?.pages?.length ?? 0} P
           </span>
         ) : video.duration > 0 ? (
-          <span className="pointer-events-none absolute bottom-1 right-1 rounded bg-black/85 px-1 py-0.5 font-mono text-[10px] font-semibold text-white">
+          <span className="pointer-events-none absolute bottom-1 right-1 z-10 rounded bg-black/85 px-1 py-0.5 font-mono text-[10px] font-semibold text-white">
             {formatDuration(video.duration)}
           </span>
         ) : null}
         {progressRatio > 1 && (
-          <div className="pointer-events-none absolute bottom-0 left-0 right-0 h-1 bg-zinc-800">
+          <div className="pointer-events-none absolute bottom-0 left-0 right-0 z-10 h-1 bg-zinc-800">
             <div className="h-full bg-rose-500" style={{ width: `${progressRatio}%` }} />
           </div>
         )}
