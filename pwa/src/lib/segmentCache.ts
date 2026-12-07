@@ -216,24 +216,36 @@ export function createCachedDriveFragmentLoader(
   class CachedDriveFragmentLoader extends BaseLoader {
     private loadSeq = 0;
     private activeRelease: (() => void) | null = null;
+    private isDestroying = false;
 
     constructor(config: HlsConfig) {
       super(config);
     }
 
-    override abort(): void {
+    private cleanupLocalState(): void {
       this.loadSeq += 1;
       if (this.activeRelease) {
         const rel = this.activeRelease;
         this.activeRelease = null;
         rel();
       }
+    }
+
+    override abort(): void {
+      this.cleanupLocalState();
+      if (this.isDestroying) return;
       super.abort();
     }
 
     override destroy(): void {
-      this.abort();
-      super.destroy();
+      if (this.isDestroying) return;
+      this.isDestroying = true;
+      this.cleanupLocalState();
+      try {
+        super.destroy();
+      } finally {
+        this.isDestroying = false;
+      }
     }
 
     override load(
@@ -366,7 +378,7 @@ export function createCachedDriveFragmentLoader(
         },
         onAbort: (stats, ctx, networkDetails) => {
           release();
-          if (callbacks.onAbort) {
+          if (!this.isDestroying && callbacks.onAbort) {
             callbacks.onAbort(stats, ctx, networkDetails);
           }
         },
