@@ -35,7 +35,7 @@ export function base64ToUint8Array(b64: string): Uint8Array {
 
 export function uint8ArrayToBase64(bytes: Uint8Array): string {
   let binary = "";
-  const chunkSize = 0x8000;
+  const chunkSize = 0x2000;
   for (let i = 0; i < bytes.length; i += chunkSize) {
     const chunk = bytes.subarray(i, i + chunkSize);
     binary += String.fromCharCode(...chunk);

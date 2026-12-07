@@ -279,11 +279,13 @@ export function extractAutoGenres(
   video: VaultVideoItem,
   allowedCustomGenres?: Set<string>
 ): string[] {
-  const haystack = `${video.title} ${video.sourceFileName ?? ""}`.normalize("NFKC").toLowerCase();
+  const safeTitle = typeof video?.title === "string" ? video.title : "";
+  const haystack = `${safeTitle} ${video?.sourceFileName ?? ""}`.normalize("NFKC").toLowerCase();
   const matched = new Set<string>();
 
-  if (video.manifest?.genres) {
+  if (Array.isArray(video?.manifest?.genres)) {
     for (const g of video.manifest.genres) {
+      if (typeof g !== "string") continue;
       const trimmed = g.trim();
       if (
         trimmed &&
@@ -398,6 +400,7 @@ export function sortGenresForCard(genres: string[]): {
 }
 
 export function extractSeriesBadge(title: string): string | null {
+  if (typeof title !== "string" || !title) return null;
   const bracketMatch = title.match(/^[【\[『「]([^】\]』」]{2,18})[】\]』」]/);
   return bracketMatch ? bracketMatch[1].trim() : null;
 }

@@ -1151,7 +1151,7 @@ async function listFolderChildren(
     }>(`${DRIVE_API_BASE}/files?${params.toString()}`, accessToken);
 
     if (data.files) {
-      entries.push(...data.files);
+      for (const f of data.files) entries.push(f);
     }
     pageToken = data.nextPageToken;
   } while (pageToken);
@@ -1313,7 +1313,9 @@ export async function listUserMetaRevisions(
       `${DRIVE_API_BASE}/files/${encodeURIComponent(syncFileId)}/revisions?${params.toString()}`,
       accessToken
     );
-    if (data.revisions) all.push(...data.revisions);
+    if (data.revisions) {
+      for (const rev of data.revisions) all.push(rev);
+    }
     pageToken = data.nextPageToken;
   } while (pageToken);
   return all;

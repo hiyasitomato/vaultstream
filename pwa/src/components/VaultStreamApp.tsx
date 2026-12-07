@@ -483,6 +483,7 @@ export default function VaultStreamApp() {
   const [queue, setQueue] = useState<VaultVideoItem[]>([]);
   const [queueIndex, setQueueIndex] = useState<number>(-1);
   const queueHydratedRef = useRef(false);
+  const skipNextQueuePersistRef = useRef(false);
   const lastAppliedQueueTsRef = useRef(-1);
   const savedQueueResumeIdxRef = useRef(0);
   const [startTimeOverride, setStartTimeOverride] = useState<number | null>(null);
@@ -898,6 +899,7 @@ export default function VaultStreamApp() {
     if (!shouldHydrate) return;
 
     queueHydratedRef.current = true;
+    skipNextQueuePersistRef.current = true;
     lastAppliedQueueTsRef.current = savedTs;
 
     const savedIds = userData.queueIds ?? [];
@@ -925,6 +927,10 @@ export default function VaultStreamApp() {
   // Persist playback queue locally + encrypted Google Drive user_meta.enc on every change
   useEffect(() => {
     if (!queueHydratedRef.current) return;
+    if (skipNextQueuePersistRef.current) {
+      skipNextQueuePersistRef.current = false;
+      return;
+    }
     const nextIds = queue.map((v) => v.id);
     const nextIdx =
       queueIndex >= 0 && queueIndex < nextIds.length

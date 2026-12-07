@@ -118,6 +118,7 @@ function kanjiNumToInt(raw: string): number | null {
 }
 
 export function extractSeriesBaseTitle(title: string): string {
+  if (typeof title !== "string" || !title) return "";
   let s = title.normalize("NFKC").toLowerCase();
   s = s.replace(/\.(mp4|mkv|webm|mov|avi|m4v|ts|libplacebo)+$/gi, "");
   // Strip bracketed author/quality metadata
@@ -136,6 +137,7 @@ export function extractSeriesBaseTitle(title: string): string {
 }
 
 export function normalizeCrossMediaTitle(title: string): string {
+  if (typeof title !== "string" || !title) return "";
   let s = title.normalize("NFKC").toLowerCase();
   // Strip common file extensions
   s = s.replace(/\.(mp4|mkv|webm|mov|avi|m4v|ts|libplacebo)+$/gi, "");
@@ -152,6 +154,7 @@ export function normalizeCrossMediaTitle(title: string): string {
 }
 
 export function extractEpisodeOrderKey(title: string): number {
+  if (typeof title !== "string" || !title) return 500;
   const s = title.normalize("NFKC").replace(/\.(mp4|mkv|webm|mov|avi|m4v|ts|libplacebo)+$/gi, "");
   const clean = s.replace(/\[[^\]]*\]|\([^)]*\)|【[^】]*】|（[^）]*）/g, " ");
 

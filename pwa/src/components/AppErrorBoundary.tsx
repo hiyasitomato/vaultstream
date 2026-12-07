@@ -4,6 +4,8 @@ import React from "react";
 
 interface ErrorBoundaryState {
   error: Error | null;
+  componentStack: string;
+  copied: boolean;
 }
 
 const CHUNK_RELOAD_KEY = "vaultstream_chunk_reload_v1";
@@ -40,14 +42,18 @@ export default class AppErrorBoundary extends React.Component<
   { children: React.ReactNode },
   ErrorBoundaryState
 > {
-  state: ErrorBoundaryState = { error: null };
+  state: ErrorBoundaryState = { error: null, componentStack: "", copied: false };
 
-  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+  static getDerivedStateFromError(error: Error): Partial<ErrorBoundaryState> {
     return { error };
   }
 
-  componentDidCatch(error: Error): void {
+  componentDidCatch(error: Error, info: React.ErrorInfo): void {
     if (typeof window === "undefined") return;
+    const compStack = typeof info?.componentStack === "string" ? info.componentStack.trim() : "";
+    if (compStack) {
+      this.setState({ componentStack: compStack });
+    }
     if (isChunkLoadLikeError(error)) {
       try {
         const lastReload = Number(window.sessionStorage.getItem(CHUNK_RELOAD_KEY) || "0");
@@ -99,19 +105,59 @@ export default class AppErrorBoundary extends React.Component<
     }
   };
 
+  private formatDiagnostics(): string {
+    const err = this.state.error;
+    if (!err) return "";
+    const header = `${err.name}: ${err.message}`;
+    const rawStack = typeof err.stack === "string" ? err.stack.trim() : "";
+    const stackLines = rawStack
+      ? rawStack
+          .split("\n")
+          .slice(0, 14)
+          .join("\n")
+      : "";
+    const compLines = this.state.componentStack
+      ? this.state.componentStack
+          .split("\n")
+          .slice(0, 10)
+          .join("\n")
+      : "";
+    const parts = [header];
+    if (stackLines && stackLines !== header) {
+      parts.push(`--- Stack ---\n${stackLines}`);
+    }
+    if (compLines) {
+      parts.push(`--- Component ---\n${compLines}`);
+    }
+    return parts.join("\n\n");
+  }
+
+  private handleCopyDiagnostics = async () => {
+    const text = this.formatDiagnostics();
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      this.setState({ copied: true });
+      setTimeout(() => this.setState({ copied: false }), 2000);
+    } catch {
+      // Ignore clipboard failures
+    }
+  };
+
   render() {
     if (this.state.error) {
+      const details = this.formatDiagnostics();
       return (
         <div className="flex min-h-screen flex-col items-center justify-center bg-[#0b0b0e] p-6 text-zinc-100">
-          <div className="w-full max-w-md rounded-2xl border border-zinc-800 bg-zinc-950 p-6 shadow-2xl">
+          <div className="w-full max-w-lg rounded-2xl border border-zinc-800 bg-zinc-950 p-6 shadow-2xl">
             <h1 className="text-base font-bold text-white">
               ページの読み込み中にエラーが発生しました
             </h1>
             <p className="mt-2 text-xs leading-relaxed text-zinc-400">
               更新直後の古いキャッシュが残っている可能性があります。下のボタンでキャッシュを整理して再読み込みしてください。
             </p>
-            <pre className="mt-3 max-h-36 overflow-auto rounded-lg border border-zinc-800 bg-black/60 p-2.5 font-mono text-[11px] text-rose-300">
-              {this.state.error.name}: {this.state.error.message}
+            <pre className="mt-3 max-h-60 overflow-auto whitespace-pre-wrap break-all rounded-lg border border-zinc-800 bg-black/60 p-2.5 font-mono text-[10px] leading-relaxed text-rose-300">
+              {details}
             </pre>
             <div className="mt-4 flex flex-wrap gap-2">
               <button
@@ -123,8 +169,15 @@ export default class AppErrorBoundary extends React.Component<
               </button>
               <button
                 type="button"
+                onClick={() => void this.handleCopyDiagnostics()}
+                className="rounded-xl border border-zinc-700 bg-zinc-900 px-3.5 py-2.5 text-xs font-semibold text-zinc-200 transition hover:bg-zinc-800"
+              >
+                {this.state.copied ? "コピー済み" : "詳細をコピー"}
+              </button>
+              <button
+                type="button"
                 onClick={() => window.location.reload()}
-                className="rounded-xl border border-zinc-700 bg-zinc-900 px-4 py-2.5 text-xs font-semibold text-zinc-200 transition hover:bg-zinc-800"
+                className="rounded-xl border border-zinc-700 bg-zinc-900 px-3.5 py-2.5 text-xs font-semibold text-zinc-200 transition hover:bg-zinc-800"
               >
                 再読み込み
               </button>

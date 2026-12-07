@@ -16,24 +16,29 @@ function getSharedObserver(rootMargin: string, threshold = 0.01): SharedObserver
   if (existing) return existing;
 
   const callbacks = new WeakMap<Element, { cb: VisibilityCallback; once: boolean }>();
-  const observer = new IntersectionObserver(
-    (entries) => {
-      for (const entry of entries) {
-        const meta = callbacks.get(entry.target);
-        if (!meta) continue;
-        if (meta.once) {
-          if (entry.isIntersecting) {
-            callbacks.delete(entry.target);
-            observer.unobserve(entry.target);
-            meta.cb(true);
+  let observer: IntersectionObserver;
+  try {
+    observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          const meta = callbacks.get(entry.target);
+          if (!meta) continue;
+          if (meta.once) {
+            if (entry.isIntersecting) {
+              callbacks.delete(entry.target);
+              observer.unobserve(entry.target);
+              meta.cb(true);
+            }
+          } else {
+            meta.cb(entry.isIntersecting);
           }
-        } else {
-          meta.cb(entry.isIntersecting);
         }
-      }
-    },
-    { rootMargin, threshold }
-  );
+      },
+      { rootMargin, threshold }
+    );
+  } catch {
+    return null;
+  }
 
   const created = { observer, callbacks };
   observerPool.set(key, created);
