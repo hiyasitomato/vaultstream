@@ -1724,11 +1724,13 @@ export function getSegmentUrlForTime(
   targetTimeSec = 0
 ): string | null {
   if (!manifest) return null;
-  // Prefer lightweight variant segment for fastest hover prefetch when available
+  // Prefer original HD segment so hover/next-video prefetch warms the exact rendition we start in
   const segMap =
-    manifest.variants && manifest.variants.length > 0
-      ? manifest.variants[0].segments
-      : manifest.segments;
+    manifest.segments && Object.keys(manifest.segments).length > 0
+      ? manifest.segments
+      : manifest.variants && manifest.variants.length > 0
+        ? manifest.variants[0].segments
+        : undefined;
   if (!segMap) return null;
   const names = Object.keys(segMap).sort();
   if (names.length === 0) return null;
@@ -1756,9 +1758,11 @@ export function getOpeningSegmentUrls(
 ): string[] {
   if (!manifest || count <= 0) return [];
   const segMap =
-    manifest.variants && manifest.variants.length > 0
-      ? manifest.variants[0].segments
-      : manifest.segments;
+    manifest.segments && Object.keys(manifest.segments).length > 0
+      ? manifest.segments
+      : manifest.variants && manifest.variants.length > 0
+        ? manifest.variants[0].segments
+        : undefined;
   if (!segMap) return [];
   const names = Object.keys(segMap).sort();
   return names
@@ -1877,20 +1881,14 @@ export function prewarmVideoForInstantPlay(
 
   if (video.kind === "hls" && video.manifest) {
     prefetchHlsPlaylist(video.manifest, accessToken, masterKey);
-    const hasLowVariant = Boolean(video.manifest.variants && video.manifest.variants.length > 0);
-    if (hasLowVariant) {
-      const lowUrl = getCacheSegmentUrls(video.manifest, video.duration, resumeTimeSec, 1, 0)[0];
-      const hdUrl = getCacheSegmentUrls(video.manifest, video.duration, resumeTimeSec, 0, 1)[0];
-      if (lowUrl) {
-        prefetchSegmentUrl(lowUrl, accessToken, priority, true);
-      }
-      if (priority === "high" && hdUrl && hdUrl !== lowUrl) {
-        prefetchSegmentUrl(hdUrl, accessToken, "low", true);
-      }
+    // Prioritize original HD segment so playback starts crisp immediately without dropping to 360p!
+    const hdUrl = getCacheSegmentUrls(video.manifest, video.duration, resumeTimeSec, 0, 1)[0];
+    if (hdUrl) {
+      prefetchSegmentUrl(hdUrl, accessToken, priority, true);
     } else {
-      const segUrl = getCacheSegmentUrls(video.manifest, video.duration, resumeTimeSec, 0, 1)[0];
-      if (segUrl) {
-        prefetchSegmentUrl(segUrl, accessToken, priority, true);
+      const fallbackUrl = getCacheSegmentUrls(video.manifest, video.duration, resumeTimeSec, 1, 0)[0];
+      if (fallbackUrl) {
+        prefetchSegmentUrl(fallbackUrl, accessToken, priority, true);
       }
     }
     if (video.spriteFileId && priority === "high") {

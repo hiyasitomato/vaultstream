@@ -49,7 +49,6 @@ import {
   formatBytes,
   formatDuration,
   getCachedSpriteGrid,
-  getCacheSegmentUrls,
   getSegmentUrlForTime,
   getSyncCachedThumbnailUrl,
   prefetchHlsPlaylist,
@@ -75,6 +74,29 @@ import type {
   VideoUserMeta,
 } from "@/lib/types";
 import VideoCard from "./VideoCard";
+
+type QualityPref = "auto" | "hd" | "low";
+const QUALITY_PREF_STORAGE_KEY = "vaultstream:quality_pref:v1";
+
+function loadQualityPref(): QualityPref {
+  if (typeof window === "undefined") return "auto";
+  try {
+    const raw = window.localStorage.getItem(QUALITY_PREF_STORAGE_KEY);
+    if (raw === "hd" || raw === "low" || raw === "auto") return raw;
+  } catch {
+    // Ignore storage errors
+  }
+  return "auto";
+}
+
+function saveQualityPref(pref: QualityPref): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(QUALITY_PREF_STORAGE_KEY, pref);
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 interface VideoPlayerModalProps {
   video: VaultVideoItem;
@@ -558,14 +580,19 @@ export default function VideoPlayerModal({
           urlsToRevoke = built.objectUrlsToRevoke;
           setQualityLabels(built.qualityLabels);
 
-          const hdSegUrl = getCacheSegmentUrls(
-            currentVideo.manifest,
-            currentVideo.duration,
-            resumePosition,
-            0,
-            1
-          )[0];
-          const hdCachedInRam = Boolean(hdSegUrl && hasSegmentCache(hdSegUrl));
+          const highestLevel = Math.max(0, built.qualityLabels.length - 1);
+          const pref = loadQualityPref();
+          const initialStartLevel = pref === "low" ? 0 : highestLevel;
+          const initialSelectedLevel =
+            highestLevel === 0
+              ? -1
+              : pref === "hd"
+                ? highestLevel
+                : pref === "low"
+                  ? 0
+                  : -1;
+          setSelectedLevel(initialSelectedLevel);
+          setCurrentLevel(initialStartLevel);
 
           if (Hls.isSupported() && videoEl) {
             hls = new Hls({
@@ -574,15 +601,13 @@ export default function VideoPlayerModal({
               enableSoftwareAES: false,
               lowLatencyMode: false,
               autoStartLoad: true,
-              startLevel: hdCachedInRam
-                ? Math.max(0, built.qualityLabels.length - 1)
-                : 0,
+              startLevel: initialStartLevel,
               startPosition: resumePosition > 0 ? resumePosition : -1,
               startFragPrefetch: true,
               maxBufferLength: isConstrainedDevice ? 45 : 120,
               maxMaxBufferLength: isConstrainedDevice ? 90 : 300,
               backBufferLength: isConstrainedDevice ? 30 : 90,
-              abrEwmaDefaultEstimate: 5_000_000,
+              abrEwmaDefaultEstimate: 12_000_000,
               fLoader: createCachedDriveFragmentLoader(tokenNow, Hls),
               xhrSetup: (xhr, url) => {
                 if (url.startsWith("https://www.googleapis.com/")) {
@@ -598,6 +623,10 @@ export default function VideoPlayerModal({
 
             hls.on(Hls.Events.MANIFEST_PARSED, () => {
               if (!active || !videoEl) return;
+              if (initialSelectedLevel >= 0 && hls) {
+                hls.currentLevel = initialSelectedLevel;
+                hls.loadLevel = initialSelectedLevel;
+              }
               networkRetryCount = 0;
               mediaRecoverCount = 0;
               videoEl.playbackRate = playbackRateRef.current;
@@ -1354,12 +1383,20 @@ export default function VideoPlayerModal({
   const handleSelectQualityLevel = (levelIndex: number) => {
     setSelectedLevel(levelIndex);
     setQualityMenuOpen(false);
+    const highestIdx = Math.max(0, qualityLabels.length - 1);
+    if (levelIndex === -1) {
+      saveQualityPref("auto");
+    } else if (levelIndex >= highestIdx) {
+      saveQualityPref("hd");
+    } else {
+      saveQualityPref("low");
+    }
     const hls = hlsRef.current;
     if (!hls) return;
-    hls.currentLevel = levelIndex; // -1 = Auto ABR, 0 = fast low-res, 1 = high-res
+    hls.currentLevel = levelIndex; // -1 = Auto ABR (HD-first), 0 = low-res, highest = HD
     showToast(
       levelIndex === -1
-        ? "画質: 自動（高速スタート → 高画質）"
+        ? "画質: 自動（高画質優先）"
         : `画質: ${qualityLabels[levelIndex] ?? ""}`
     );
   };
@@ -1677,9 +1714,6 @@ export default function VideoPlayerModal({
         if (!curEl) return;
         const segUrl = resolveExactSegmentUrl(targetTime);
         abortLowPriorityPrefetches(segUrl ?? undefined);
-        if (hlsRef.current && selectedLevel === -1 && qualityLabels.length > 1) {
-          hlsRef.current.nextLoadLevel = 0;
-        }
         lastLiveScrubAtRef.current = performance.now();
         pendingSeekTargetRef.current = { sec: targetTime, at: lastLiveScrubAtRef.current };
         curEl.currentTime = targetTime;
@@ -1702,7 +1736,7 @@ export default function VideoPlayerModal({
         }, 85);
       }
     },
-    [durationSec, resolveExactSegmentUrl, selectedLevel, qualityLabels.length]
+    [durationSec, resolveExactSegmentUrl]
   );
 
   const beginLiveScrub = useCallback(
@@ -1736,9 +1770,6 @@ export default function VideoPlayerModal({
         const targetTime = Math.min(liveDur, Math.max(0, rawFinalSec));
         const segUrl = resolveExactSegmentUrl(targetTime);
         abortLowPriorityPrefetches(segUrl ?? undefined);
-        if (hlsRef.current && selectedLevel === -1 && qualityLabels.length > 1) {
-          hlsRef.current.nextLoadLevel = 0;
-        }
         pendingSeekTargetRef.current = { sec: targetTime, at: performance.now() };
         el.currentTime = targetTime;
         setCurrentTimeSec(targetTime);
@@ -1748,7 +1779,7 @@ export default function VideoPlayerModal({
         videoRef.current?.play().catch(() => undefined);
       }
     },
-    [durationSec, resolveExactSegmentUrl, selectedLevel, qualityLabels.length]
+    [durationSec, resolveExactSegmentUrl]
   );
 
   const cancelLiveScrub = useCallback(() => {
@@ -2135,14 +2166,11 @@ export default function VideoPlayerModal({
       const targetTime = Math.min(liveDur, Math.max(0, rawTargetSec));
       const targetSegUrl = resolveExactSegmentUrl(targetTime);
       abortLowPriorityPrefetches(targetSegUrl ?? undefined);
-      if (hlsRef.current && selectedLevel === -1 && qualityLabels.length > 1) {
-        hlsRef.current.nextLoadLevel = 0;
-      }
       pendingSeekTargetRef.current = { sec: targetTime, at: performance.now() };
       el.currentTime = targetTime;
       setCurrentTimeSec(targetTime);
     },
-    [durationSec, resolveExactSegmentUrl, selectedLevel, qualityLabels.length]
+    [durationSec, resolveExactSegmentUrl]
   );
 
   const spriteTotalFrames = spriteGrid.cols * spriteGrid.rows;
@@ -3533,7 +3561,7 @@ export default function VideoPlayerModal({
                                     : "text-zinc-200 hover:bg-zinc-800"
                                 }`}
                               >
-                                自動 (高速スタート)
+                                自動 (高画質優先)
                               </button>
                               {qualityLabels.map((label, idx) => (
                                 <button
