@@ -2516,11 +2516,13 @@ export default function VaultStreamApp() {
       { haystack: string; createdMs: number; normTitle: string }
     >();
     for (const v of videos) {
+      if (!v || !v.id) continue;
+      const safeTitle = typeof v.title === "string" ? v.title : "";
       const genres = videoGenresMap[v.id] ?? EMPTY_STRING_ARRAY;
-      const haystack = `${v.title} ${v.sourceFileName ?? ""} ${genres.join(" ")}`.toLowerCase();
-      const parsedMs = Date.parse(v.createdAt);
+      const haystack = `${safeTitle} ${v.sourceFileName ?? ""} ${genres.join(" ")}`.toLowerCase();
+      const parsedMs = v.createdAt ? Date.parse(v.createdAt) : NaN;
       const createdMs = Number.isFinite(parsedMs) ? parsedMs : 0;
-      const normTitle = normalizeCrossMediaTitle(v.title) || v.id;
+      const normTitle = normalizeCrossMediaTitle(safeTitle) || v.id;
       map.set(v.id, { haystack, createdMs, normTitle });
     }
     return map;

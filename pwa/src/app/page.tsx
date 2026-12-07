@@ -1,5 +1,10 @@
+import AppErrorBoundary from "@/components/AppErrorBoundary";
 import VaultStreamApp from "@/components/VaultStreamApp";
 
 export default function HomePage() {
-  return <VaultStreamApp />;
+  return (
+    <AppErrorBoundary>
+      <VaultStreamApp />
+    </AppErrorBoundary>
+  );
 }

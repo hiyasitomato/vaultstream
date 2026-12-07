@@ -1,4 +1,4 @@
-const CACHE_NAME = "vaultstream-shell-v3";
+const CACHE_NAME = "vaultstream-shell-v4";
 const SHELL_ASSETS = ["/", "/manifest.webmanifest", "/icon.svg"];
 
 self.addEventListener("install", (event) => {
@@ -10,11 +10,13 @@ self.addEventListener("install", (event) => {
 
 self.addEventListener("activate", (event) => {
   event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
-    )
+    caches
+      .keys()
+      .then((keys) =>
+        Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+      )
+      .then(() => self.clients.claim())
   );
-  self.clients.claim();
 });
 
 self.addEventListener("fetch", (event) => {
@@ -28,7 +30,8 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Immutable Next.js static chunks & icons -> Cache-First (0ms instant launch!)
+  // Immutable content-hashed Next.js static chunks & icons -> Cache-First (0ms!)
+  // Guard against ever caching a 404/HTML fallback response for JS/CSS assets.
   if (
     url.pathname.startsWith("/_next/static/") ||
     url.pathname === "/icon.svg" ||
@@ -38,7 +41,10 @@ self.addEventListener("fetch", (event) => {
       caches.match(event.request).then((cached) => {
         if (cached) return cached;
         return fetch(event.request).then((res) => {
-          if (res && res.ok) {
+          const ct = res.headers.get("content-type") || "";
+          const isStaticAsset = url.pathname.startsWith("/_next/static/");
+          const validType = !isStaticAsset || !ct.includes("text/html");
+          if (res && res.ok && validType) {
             const copy = res.clone();
             caches.open(CACHE_NAME).then((c) => c.put(event.request, copy)).catch(() => undefined);
           }
@@ -49,24 +55,16 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // App Shell HTML -> Stale-While-Revalidate (~1ms instant paint + silent background update!)
+  // App HTML -> Network-First (always matches latest deploy chunk hashes!) with fast offline/cache fallback
   event.respondWith(
-    caches.match(event.request).then((cached) => {
-      const networkFetch = fetch(event.request)
-        .then((res) => {
-          if (res && res.ok) {
-            const copy = res.clone();
-            caches.open(CACHE_NAME).then((c) => c.put(event.request, copy)).catch(() => undefined);
-          }
-          return res;
-        })
-        .catch(() => cached);
-
-      if (cached) {
-        event.waitUntil(networkFetch.catch(() => undefined));
-        return cached;
-      }
-      return networkFetch;
-    })
+    fetch(event.request)
+      .then((res) => {
+        if (res && res.ok) {
+          const copy = res.clone();
+          caches.open(CACHE_NAME).then((c) => c.put(event.request, copy)).catch(() => undefined);
+        }
+        return res;
+      })
+      .catch(() => caches.match(event.request))
   );
 });
