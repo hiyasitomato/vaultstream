@@ -97,6 +97,7 @@ import {
   matchesGenreGroup,
 } from "@/lib/genres";
 import { clearSegmentCache, isMainSegmentLoading } from "@/lib/segmentCache";
+import { observeElementOnce } from "@/lib/sharedObserver";
 import {
   clearAllThumbDbCache,
   DISK_CACHE_PRESETS_MB,
@@ -163,7 +164,31 @@ const ExternalUrlModal = dynamic(() => import("./ExternalUrlModal"), { ssr: fals
 const TagEditorModal = dynamic(() => import("./TagEditorModal"), { ssr: false });
 
 const EMPTY_VIDEO_ARRAY: VaultVideoItem[] = [];
+const EMPTY_GENRE_COUNT_MAP = new Map<string, number>();
+const EMPTY_GROUP_COUNT_MAP = new Map<GenreGroupId, number>();
+const EMPTY_CUSTOM_GENRE_ARRAY: CustomGenreDef[] = [];
 const JA_TITLE_COLLATOR = new Intl.Collator("ja", { numeric: true, sensitivity: "base" });
+
+function applyCustomThumbStamps(
+  items: VaultVideoItem[],
+  metaMap: Record<string, VideoUserMeta>
+): VaultVideoItem[] {
+  let changed = false;
+  const next = items.map((v) => {
+    const meta = metaMap[v.id];
+    const effectiveStamp =
+      meta?.thumbnailUpdatedAt ??
+      (typeof meta?.thumbnailTimeSec === "number"
+        ? `custom-${Math.round(meta.thumbnailTimeSec * 10)}`
+        : undefined);
+    if (effectiveStamp && v.thumbnailModifiedTime !== effectiveStamp) {
+      changed = true;
+      return { ...v, thumbnailModifiedTime: effectiveStamp };
+    }
+    return v;
+  });
+  return changed ? next : items;
+}
 
 let playerChunksPreloaded = false;
 function preloadPlayerChunks(): void {
@@ -292,16 +317,28 @@ const CrossMediaMiniThumb = memo(function CrossMediaMiniThumb({
   label: string;
   thumbVersion?: number;
 }) {
-  const [url, setUrl] = useState<string | null>(() =>
-    getSyncCachedThumbnailUrl(
-      item.thumbnailFileId,
-      Boolean(item.encrypted),
-      item.thumbnailModifiedTime
-    )
+  const boxRef = useRef<HTMLDivElement | null>(null);
+  const initialUrl = getSyncCachedThumbnailUrl(
+    item.thumbnailFileId,
+    Boolean(item.encrypted),
+    item.thumbnailModifiedTime
   );
+  const [inView, setInView] = useState(() => Boolean(initialUrl));
+  const [url, setUrl] = useState<string | null>(() => initialUrl);
+
+  useEffect(() => {
+    if (url || !item.thumbnailFileId) return;
+    const el = boxRef.current;
+    if (!el) return;
+    return observeElementOnce(el, () => setInView(true), "900px 200px");
+  }, [url, item.thumbnailFileId]);
+
   useEffect(() => {
     let active = true;
-    if (!item.thumbnailFileId) return;
+    if (!item.thumbnailFileId) {
+      setUrl(null);
+      return;
+    }
     const sync = getSyncCachedThumbnailUrl(
       item.thumbnailFileId,
       Boolean(item.encrypted),
@@ -311,6 +348,7 @@ const CrossMediaMiniThumb = memo(function CrossMediaMiniThumb({
       setUrl(sync);
       return;
     }
+    if (!inView) return;
     driveFetchCachedThumbnailUrl(
       item.thumbnailFileId,
       accessToken,
@@ -327,6 +365,7 @@ const CrossMediaMiniThumb = memo(function CrossMediaMiniThumb({
       active = false;
     };
   }, [
+    inView,
     item.thumbnailFileId,
     item.thumbnailModifiedTime,
     item.encrypted,
@@ -338,7 +377,10 @@ const CrossMediaMiniThumb = memo(function CrossMediaMiniThumb({
   const needsAmbientBlur = item.kind === "manga";
 
   return (
-    <div className="relative h-24 flex-1 overflow-hidden rounded-lg bg-[#060609] ring-1 ring-white/15">
+    <div
+      ref={boxRef}
+      className="relative h-24 flex-1 overflow-hidden rounded-lg bg-[#060609] ring-1 ring-white/15"
+    >
       {url ? (
         <>
           {needsAmbientBlur && (
@@ -347,14 +389,18 @@ const CrossMediaMiniThumb = memo(function CrossMediaMiniThumb({
               src={url}
               alt=""
               aria-hidden="true"
-              className="pointer-events-none absolute inset-0 h-full w-full scale-125 object-cover opacity-75 blur-xl saturate-[1.8] brightness-[0.34]"
+              decoding="async"
+              draggable={false}
+              className="pointer-events-none absolute inset-0 h-full w-full scale-110 object-cover opacity-75 blur-md saturate-150 brightness-[0.34]"
             />
           )}
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img
             src={url}
             alt={item.title}
-            className="absolute inset-0 z-10 h-full w-full object-contain drop-shadow-[0_6px_14px_rgba(0,0,0,0.85)]"
+            decoding="async"
+            draggable={false}
+            className="absolute inset-0 z-10 h-full w-full object-contain"
           />
         </>
       ) : (
@@ -362,7 +408,7 @@ const CrossMediaMiniThumb = memo(function CrossMediaMiniThumb({
           {item.kind === "manga" ? <BookOpen className="h-5 w-5" /> : <Film className="h-5 w-5" />}
         </div>
       )}
-      <span className="pointer-events-none absolute bottom-1 left-1 z-20 rounded bg-black/75 px-1.5 py-0.5 text-[9px] font-bold text-white backdrop-blur-sm">
+      <span className="pointer-events-none absolute bottom-1 left-1 z-20 rounded bg-black/80 px-1.5 py-0.5 text-[9px] font-bold text-white">
         {label}
       </span>
     </div>
@@ -383,10 +429,15 @@ export default function VaultStreamApp() {
 
   const [videos, setVideos] = useState<VaultVideoItem[]>([]);
   const [progressMap, setProgressMap] = useState<Record<string, PlaybackProgress>>({});
+  const progressMapRef = useRef<Record<string, PlaybackProgress>>({});
+  const progressDirtyWhileOpenRef = useRef(false);
   const [thumbVersions, setThumbVersions] = useState<Record<string, number>>({});
 
   // User-managed genres, favorites & sync state
   const [userData, setUserData] = useState<SyncedVaultUserData>(() => createDefaultUserData());
+  const userDataRef = useRef<SyncedVaultUserData>(userData);
+  userDataRef.current = userData;
+  const modalOpenRef = useRef(false);
   const syncFileIdRef = useRef<string | null>(null);
   const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingSyncDataRef = useRef<SyncedVaultUserData | null>(null);
@@ -516,15 +567,34 @@ export default function VaultStreamApp() {
     queueIndex >= 0 && queueIndex < queue.length ? queue[queueIndex] : null;
   const activeVideo =
     currentQueueItem && currentQueueItem.kind !== "manga" ? currentQueueItem : null;
+  modalOpenRef.current = Boolean(activeVideo || activeManga);
 
   const queueIdSet = useMemo(() => new Set(queue.map((v) => v.id)), [queue]);
 
-  // Freeze recommendation progress snapshot while a video/manga modal is open so 5s ticks never re-sort the grid mid-playback
+  // Flush buffered playback progress into React state when switching videos/manga or closing modals
+  // so 5s mid-playback ticks never trigger 6,000-line Home re-renders behind an active modal!
   useEffect(() => {
+    if (progressDirtyWhileOpenRef.current) {
+      progressDirtyWhileOpenRef.current = false;
+      const latestProgress = progressMapRef.current;
+      setProgressMap(latestProgress);
+      setUserData((prev) => {
+        const next: SyncedVaultUserData = {
+          ...prev,
+          progress: latestProgress,
+        };
+        userDataRef.current = next;
+        return next;
+      });
+      if (!activeVideo && !activeManga) {
+        setRecProgressSnapshot(latestProgress);
+      }
+      return;
+    }
     if (!activeVideo && !activeManga) {
       setRecProgressSnapshot(progressMap);
     }
-  }, [activeVideo, activeManga, progressMap]);
+  }, [activeVideo?.id, activeManga?.id, activeVideo, activeManga, progressMap]);
 
   const queueToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
@@ -782,8 +852,12 @@ export default function VaultStreamApp() {
           syncFileIdRef.current
         );
         syncFileIdRef.current = fileId;
-        saveLocalUserData(toSave);
-        setUserData((cur) => mergeSyncedUserData(cur, toSave));
+        saveLocalUserData(toSave, true);
+        setUserData((cur) => {
+          const merged = mergeSyncedUserData(cur, toSave);
+          userDataRef.current = merged;
+          return merged;
+        });
         setSyncStatus("saved");
       } catch {
         // Keep payload queued so next edit or flush retries cleanly
@@ -877,16 +951,18 @@ export default function VaultStreamApp() {
       delayMs = 250,
       urgent = true
     ) => {
-      setUserData((prev) => {
-        const next: SyncedVaultUserData = {
-          ...updater(prev),
-          version: 1,
-          updatedAt: Date.now(),
-        };
-        saveLocalUserData(next);
-        scheduleCloudSync(next, accessToken, masterKey, folderId, delayMs, urgent);
-        return next;
-      });
+      const prev = userDataRef.current;
+      const updated = updater(prev);
+      if (updated === prev) return;
+      const next: SyncedVaultUserData = {
+        ...updated,
+        version: 1,
+        updatedAt: Date.now(),
+      };
+      userDataRef.current = next;
+      setUserData(next);
+      saveLocalUserData(next, urgent);
+      scheduleCloudSync(next, accessToken, masterKey, folderId, delayMs, urgent);
     },
     [accessToken, masterKey, folderId, scheduleCloudSync]
   );
@@ -982,45 +1058,70 @@ export default function VaultStreamApp() {
         let cachedItems: VaultVideoItem[] | null = null;
         const syncStamps = forceFullScan ? {} : loadDriveSyncStamps(cleanFolderId);
 
-        // 0.01s Instant Boot: restore VaultConfig + cached CryptoKey (~1ms!) + IndexedDB library + batch-warm top 36 thumbs in 1 transaction!
         if (!forceFullScan) {
-          const [loadedCfg, loadedItems] = await Promise.all([
-            Promise.resolve(loadCachedVaultConfig(cleanFolderId)),
-            loadCachedVideoListAsync<VaultVideoItem>(cleanFolderId),
-          ]);
-          cachedCfg = loadedCfg;
-          cachedItems = loadedItems;
-          if (cachedCfg && !keyToUse) {
-            const savedPass = loadSavedPassphrase();
-            if (savedPass) {
-              try {
-                keyToUse = await unlockVaultWithPassphrase(savedPass, cachedCfg, true);
-                setVaultConfig(cachedCfg);
-                setMasterKey(keyToUse);
-              } catch {
-                // Fall back to fresh inspectVaultRoot below if vault.json changed
-                keyToUse = null;
-              }
-            }
-          } else if (cachedCfg) {
-            setVaultConfig((prev) => prev ?? cachedCfg);
-          }
-          if (cachedItems && cachedItems.length > 0 && (!cachedCfg || keyToUse)) {
-            const initialItems = cachedItems;
-            await batchWarmThumbnailsFromDisk(initialItems.slice(0, 36), keyToUse).catch(() => 0);
-            setVideos((prev) => (prev.length === 0 ? initialItems : prev));
-            setLoading(false);
-          }
+          cachedCfg = loadCachedVaultConfig(cleanFolderId);
         }
 
-        // Single root inspection call (skips vault.json download if modifiedTime unchanged!)
-        const snapshot = await inspectVaultRoot(
+        // Kick off Google Drive root inspection immediately in parallel with local IDB + key restore!
+        const inspectPromise = inspectVaultRoot(
           cleanFolderId,
           token,
           cachedCfg
             ? { config: cachedCfg, modifiedTime: syncStamps.configModifiedTime }
             : undefined
         );
+
+        // 0.01s Instant Boot: restore cached CryptoKey (~1ms!) + IndexedDB library + batch-warm top thumbs in parallel with Drive!
+        if (!forceFullScan) {
+          const savedPass = cachedCfg && !keyToUse ? loadSavedPassphrase() : null;
+          const [loadedItems, unlockedKey] = await Promise.all([
+            loadCachedVideoListAsync<VaultVideoItem>(cleanFolderId),
+            cachedCfg && !keyToUse && savedPass
+              ? unlockVaultWithPassphrase(savedPass, cachedCfg, true).catch(() => null)
+              : Promise.resolve(keyToUse),
+          ]);
+          cachedItems = loadedItems;
+          if (cachedCfg && !keyToUse && unlockedKey) {
+            keyToUse = unlockedKey;
+            setVaultConfig(cachedCfg);
+            setMasterKey(keyToUse);
+          } else if (cachedCfg) {
+            setVaultConfig((prev) => prev ?? cachedCfg);
+          }
+          if (cachedItems && cachedItems.length > 0 && (!cachedCfg || keyToUse)) {
+            const stampedInitial = applyCustomThumbStamps(
+              cachedItems,
+              userDataRef.current.videoMeta
+            );
+            cachedItems = stampedInitial;
+            const localProg = progressMapRef.current;
+            const warmList: VaultVideoItem[] = [];
+            const seenWarm = new Set<string>();
+            for (const it of stampedInitial) {
+              const p = localProg[it.id];
+              if (p && p.currentTime > 5 && (p.duration <= 0 || p.currentTime < p.duration - 10)) {
+                if (!seenWarm.has(it.id)) {
+                  seenWarm.add(it.id);
+                  warmList.push(it);
+                  if (warmList.length >= 10) break;
+                }
+              }
+            }
+            for (const it of stampedInitial) {
+              if (warmList.length >= 42) break;
+              if (!seenWarm.has(it.id)) {
+                seenWarm.add(it.id);
+                warmList.push(it);
+              }
+            }
+            await batchWarmThumbnailsFromDisk(warmList, keyToUse).catch(() => 0);
+            setVideos((prev) => (prev.length === 0 ? stampedInitial : prev));
+            setLoading(false);
+          }
+        }
+
+        // Await the already-in-flight Drive root inspection
+        const snapshot = await inspectPromise;
         const cfg = snapshot.vaultConfig;
         setVaultConfig(cfg);
         saveCachedVaultConfig(cleanFolderId, cfg);
@@ -1114,9 +1215,10 @@ export default function VaultStreamApp() {
         ]);
 
         if (!canReuseCachedLibrary) {
-          setVideos(items);
-          saveCachedVideoList(cleanFolderId, items);
-          batchWarmThumbnailsFromDisk(items.slice(0, 36), keyToUse).catch(() => undefined);
+          const stampedFresh = applyCustomThumbStamps(items, userDataRef.current.videoMeta);
+          setVideos(stampedFresh);
+          saveCachedVideoList(cleanFolderId, stampedFresh);
+          batchWarmThumbnailsFromDisk(stampedFresh.slice(0, 36), keyToUse).catch(() => undefined);
         }
 
         saveDriveSyncStamps(cleanFolderId, {
@@ -1141,6 +1243,7 @@ export default function VaultStreamApp() {
           const mergedBase = mergeSyncedUserData(localWithProgress, remoteUserData);
           const mergedProgress = mergedBase.progress ?? localProgress;
           saveAllProgress(mergedProgress);
+          progressMapRef.current = mergedProgress;
           setProgressMap(mergedProgress);
 
           const seededGenres =
@@ -1152,8 +1255,9 @@ export default function VaultStreamApp() {
             customGenres: seededGenres,
             progress: mergedProgress,
           };
+          userDataRef.current = mergedUserData;
           setUserData(mergedUserData);
-          saveLocalUserData(mergedUserData);
+          saveLocalUserData(mergedUserData, true);
 
           const remoteMetaJson = JSON.stringify(remoteUserData.videoMeta ?? {});
           const mergedMetaJson = JSON.stringify(mergedUserData.videoMeta ?? {});
@@ -1186,8 +1290,9 @@ export default function VaultStreamApp() {
             progress: localProgress,
             updatedAt: Date.now(),
           };
+          userDataRef.current = withProgress;
           setUserData(withProgress);
-          saveLocalUserData(withProgress);
+          saveLocalUserData(withProgress, true);
           scheduleCloudSync(withProgress, token, keyToUse, cleanFolderId);
         }
         }
@@ -1212,8 +1317,12 @@ export default function VaultStreamApp() {
 
   // Restore local state, URL #autoconfig= auto-provisioning & saved OAuth session on mount
   useEffect(() => {
-    setProgressMap(loadAllProgress());
-    setUserData(loadLocalUserData());
+    const initialProgress = loadAllProgress();
+    const initialUserData = loadLocalUserData();
+    progressMapRef.current = initialProgress;
+    userDataRef.current = initialUserData;
+    setProgressMap(initialProgress);
+    setUserData(initialUserData);
 
     let resolvedClient = getSavedClientIdOverride() || ENV_CLIENT_ID;
     let resolvedFolder = getSavedFolderIdOverride() || ENV_FOLDER_ID;
@@ -1276,9 +1385,33 @@ export default function VaultStreamApp() {
       navigator.serviceWorker.register(`${BASE_PATH}/sw.js`).catch(() => undefined);
     }
     requestPersistentStorage().catch(() => undefined);
-    warmDiskKeyIndex().catch(() => undefined);
 
-    // Preload VideoPlayerModal & MangaReaderModal chunks silently during idle so 1st click is 0ms!
+    // Defer IndexedDB key-index warm-up to browser idle so it never blocks first paint!
+    const winWithIdle = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    let idleId: number | null = null;
+    let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+    const runIdleTasks = () => {
+      warmDiskKeyIndex().catch(() => undefined);
+    };
+    if (typeof winWithIdle.requestIdleCallback === "function") {
+      idleId = winWithIdle.requestIdleCallback(runIdleTasks, { timeout: 2500 });
+    } else {
+      fallbackTimer = setTimeout(runIdleTasks, 1400);
+    }
+    return () => {
+      if (idleId !== null && typeof winWithIdle.cancelIdleCallback === "function") {
+        winWithIdle.cancelIdleCallback(idleId);
+      }
+      if (fallbackTimer !== null) clearTimeout(fallbackTimer);
+    };
+  }, [loadLibrary, showQueueToast]);
+
+  // Preload VideoPlayerModal & MangaReaderModal chunks ONLY once authenticated & unlocked!
+  useEffect(() => {
+    if (!accessToken || (vaultConfig && !masterKey)) return;
     const winWithIdle = window as Window & {
       requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
       cancelIdleCallback?: (id: number) => void;
@@ -1296,7 +1429,7 @@ export default function VaultStreamApp() {
       }
       if (fallbackTimer !== null) clearTimeout(fallbackTimer);
     };
-  }, [loadLibrary, showQueueToast]);
+  }, [accessToken, vaultConfig, masterKey]);
 
   const effectiveClientIdValid = isValidClientId(clientId);
   const effectiveFolderIdValid = folderId.trim().length > 0;
@@ -1648,23 +1781,35 @@ export default function VaultStreamApp() {
 
   const handleProgressUpdated = useCallback(
     (videoId: string, progress: PlaybackProgress) => {
-      setProgressMap((prev) => ({
-        ...prev,
+      const nextProgressMap: Record<string, PlaybackProgress> = {
+        ...progressMapRef.current,
         [videoId]: progress,
-      }));
-      updateUserData(
-        (prev) => ({
-          ...prev,
-          progress: {
-            ...(prev.progress ?? {}),
-            [videoId]: progress,
-          },
-        }),
-        8000,
-        false
-      );
+      };
+      progressMapRef.current = nextProgressMap;
+
+      const prevUserData = userDataRef.current;
+      const nextUserData: SyncedVaultUserData = {
+        ...prevUserData,
+        version: 1,
+        updatedAt: Date.now(),
+        progress: {
+          ...(prevUserData.progress ?? {}),
+          [videoId]: progress,
+        },
+      };
+      userDataRef.current = nextUserData;
+      saveLocalUserData(nextUserData, false);
+      scheduleCloudSync(nextUserData, accessToken, masterKey, folderId, 8000, false);
+
+      // Avoid full-app Home re-renders on every 5s tick while a video/manga modal is open!
+      if (modalOpenRef.current) {
+        progressDirtyWhileOpenRef.current = true;
+      } else {
+        setProgressMap(nextProgressMap);
+        setUserData(nextUserData);
+      }
     },
-    [updateUserData]
+    [accessToken, masterKey, folderId, scheduleCloudSync]
   );
 
   const handleThumbnailUpdated = useCallback(
@@ -1700,23 +1845,7 @@ export default function VaultStreamApp() {
   // so every device (PC, iPhone, iPad) immediately invalidates stale IndexedDB thumbnails!
   useEffect(() => {
     const metaMap = userData.videoMeta;
-    setVideos((prev) => {
-      let changed = false;
-      const next = prev.map((v) => {
-        const meta = metaMap[v.id];
-        const effectiveStamp =
-          meta?.thumbnailUpdatedAt ??
-          (typeof meta?.thumbnailTimeSec === "number"
-            ? `custom-${Math.round(meta.thumbnailTimeSec * 10)}`
-            : undefined);
-        if (effectiveStamp && v.thumbnailModifiedTime !== effectiveStamp) {
-          changed = true;
-          return { ...v, thumbnailModifiedTime: effectiveStamp };
-        }
-        return v;
-      });
-      return changed ? next : prev;
-    });
+    setVideos((prev) => applyCustomThumbStamps(prev, metaMap));
   }, [userData.videoMeta, videos.length]);
 
   const handleToggleFavorite = useCallback(
@@ -1739,6 +1868,7 @@ export default function VaultStreamApp() {
   const videoGenresMap = useMemo(() => {
     const prev = prevVideoGenresMapRef.current;
     const map: Record<string, string[]> = {};
+    let changed = Object.keys(prev).length !== videos.length;
     for (const v of videos) {
       const nextGenres = getEffectiveGenres(v, userMetaMap[v.id], useAutoGenres, customGenres);
       const oldGenres = prev[v.id];
@@ -1750,7 +1880,11 @@ export default function VaultStreamApp() {
         map[v.id] = oldGenres;
       } else {
         map[v.id] = nextGenres;
+        changed = true;
       }
+    }
+    if (!changed) {
+      return prev;
     }
     prevVideoGenresMapRef.current = map;
     return map;
@@ -2008,8 +2142,10 @@ export default function VaultStreamApp() {
         progress: mergedProgress,
       };
 
+      userDataRef.current = finalRestored;
       setUserData(finalRestored);
-      saveLocalUserData(finalRestored);
+      saveLocalUserData(finalRestored, true);
+      progressMapRef.current = mergedProgress;
       setProgressMap(mergedProgress);
       saveAllProgress(mergedProgress);
 
@@ -2313,30 +2449,35 @@ export default function VaultStreamApp() {
     });
   }, []);
 
-  // Genre counts scoped to current category tab — unified strictly to user's 作成済みマイジャンル!
-  const genreCounts = useMemo(() => {
+  // Base genre counts scoped to current category tab (independent of selectedGenres so toggling chips is O(G)!)
+  const baseGenreCounts = useMemo(() => {
     const counts = new Map<string, number>();
     for (const cg of customGenres) {
       if (cg.name && !CATEGORY_TAG_SET.has(cg.name)) {
         counts.set(cg.name, 0);
       }
     }
-    const scopedVideos = videos.filter((v) => {
-      if (categoryTab === "all") return true;
+    for (const v of videos) {
+      const gList = videoGenresMap[v.id] ?? EMPTY_STRING_ARRAY;
       if (categoryTab === "漫画") {
-        return v.kind === "manga" || (videoGenresMap[v.id] ?? []).includes("漫画");
+        if (v.kind !== "manga" && !gList.includes("漫画")) continue;
+      } else if (categoryTab !== "all") {
+        if (v.kind === "manga" || !gList.includes(categoryTab)) continue;
       }
-      return v.kind !== "manga" && (videoGenresMap[v.id] ?? []).includes(categoryTab);
-    });
-    for (const v of scopedVideos) {
-      for (const g of getContentGenresOnly(videoGenresMap[v.id] ?? [])) {
+      for (const g of getContentGenresOnly(gList)) {
         counts.set(g, (counts.get(g) ?? 0) + 1);
       }
     }
-    return Array.from(counts.entries())
-      .filter(([genre, count]) => count > 0 || selectedGenres.includes(genre))
-      .sort((a, b) => b[1] - a[1]);
-  }, [videos, videoGenresMap, customGenres, categoryTab, selectedGenres]);
+    return Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
+  }, [videos, videoGenresMap, customGenres, categoryTab]);
+
+  const genreCounts = useMemo(() => {
+    if (selectedGenres.length === 0) {
+      return baseGenreCounts.filter(([, count]) => count > 0);
+    }
+    const selSet = new Set(selectedGenres);
+    return baseGenreCounts.filter(([genre, count]) => count > 0 || selSet.has(genre));
+  }, [baseGenreCounts, selectedGenres]);
 
   const homeGroupCounts = useMemo(() => {
     const map = new Map<GenreGroupId, number>();
@@ -2391,15 +2532,44 @@ export default function VaultStreamApp() {
     });
   }, [genreCounts, sidebarGenreMode, sidebarGenreSearch]);
 
-  const uncategorizedCount = useMemo(
-    () =>
-      videos.filter((v) => getContentGenresOnly(videoGenresMap[v.id] ?? EMPTY_STRING_ARRAY).length === 0)
-        .length,
-    [videos, videoGenresMap]
-  );
+  // Single O(V) pass for all library header/tab counters & total bytes (replaces 5 separate passes!)
+  const {
+    uncategorizedCount,
+    realVideoCount,
+    animeVideoCount,
+    mangaCount,
+    totalLibraryBytes,
+  } = useMemo(() => {
+    let uncategorized = 0;
+    let real = 0;
+    let anime = 0;
+    let manga = 0;
+    let bytes = 0;
+    for (const v of videos) {
+      bytes += v.sizeBytes ?? 0;
+      const gList = videoGenresMap[v.id] ?? EMPTY_STRING_ARRAY;
+      if (getContentGenresOnly(gList).length === 0) {
+        uncategorized += 1;
+      }
+      if (v.kind === "manga" || gList.includes("漫画")) {
+        manga += 1;
+      } else {
+        if (gList.includes("現実")) real += 1;
+        if (gList.includes("アニメ")) anime += 1;
+      }
+    }
+    return {
+      uncategorizedCount: uncategorized,
+      realVideoCount: real,
+      animeVideoCount: anime,
+      mangaCount: manga,
+      totalLibraryBytes: bytes,
+    };
+  }, [videos, videoGenresMap]);
 
-  // Total counts across ALL categories (O(V) memoized for instant ジャンル tab switching)
+  // Total counts across ALL categories (computed ONLY when ジャンル tab is active!)
   const allGenreCountsMap = useMemo(() => {
+    if (navSection !== "genres") return EMPTY_GENRE_COUNT_MAP;
     const counts = new Map<string, number>();
     for (const v of videos) {
       for (const g of videoGenresMap[v.id] ?? EMPTY_STRING_ARRAY) {
@@ -2407,9 +2577,10 @@ export default function VaultStreamApp() {
       }
     }
     return counts;
-  }, [videos, videoGenresMap]);
+  }, [navSection, videos, videoGenresMap]);
 
   const manageGroupCounts = useMemo(() => {
+    if (navSection !== "genres") return EMPTY_GROUP_COUNT_MAP;
     const map = new Map<GenreGroupId, number>();
     for (const tab of GENRE_GROUP_TABS) map.set(tab.id, 0);
     for (const cg of customGenres) {
@@ -2421,9 +2592,10 @@ export default function VaultStreamApp() {
       }
     }
     return map;
-  }, [customGenres, hideZeroGenres, allGenreCountsMap]);
+  }, [navSection, customGenres, hideZeroGenres, allGenreCountsMap]);
 
   const filteredManageGenres = useMemo(() => {
+    if (navSection !== "genres") return EMPTY_CUSTOM_GENRE_ARRAY;
     const q = manageGenreSearch.trim().toLowerCase();
     return customGenres.filter((cg) => {
       if (hideZeroGenres && (allGenreCountsMap.get(cg.name) ?? 0) === 0) {
@@ -2434,9 +2606,10 @@ export default function VaultStreamApp() {
       }
       return matchesGenreGroup(cg.name, manageGenreGroup);
     });
-  }, [customGenres, hideZeroGenres, allGenreCountsMap, manageGenreSearch, manageGenreGroup]);
+  }, [navSection, customGenres, hideZeroGenres, allGenreCountsMap, manageGenreSearch, manageGenreGroup]);
 
   const filteredBulkGenres = useMemo(() => {
+    if (!selectionMode) return EMPTY_CUSTOM_GENRE_ARRAY;
     const q = bulkGenreSearch.trim().toLowerCase();
     return customGenres.filter((cg) => {
       if (CATEGORY_TAG_SET.has(cg.name)) return false;
@@ -2445,7 +2618,7 @@ export default function VaultStreamApp() {
       }
       return matchesGenreGroup(cg.name, bulkGenreGroup);
     });
-  }, [customGenres, bulkGenreSearch, bulkGenreGroup]);
+  }, [selectionMode, customGenres, bulkGenreSearch, bulkGenreGroup]);
 
   const toggleGenreSelection = useCallback((genre: string) => {
     setOnlyUncategorized(false);
@@ -2468,27 +2641,6 @@ export default function VaultStreamApp() {
     setSortMode("recommended");
     reshuffleHome();
   };
-
-  const realVideoCount = useMemo(
-    () => videos.filter((v) => (videoGenresMap[v.id] ?? []).includes("現実")).length,
-    [videos, videoGenresMap]
-  );
-
-  const animeVideoCount = useMemo(
-    () =>
-      videos.filter(
-        (v) => v.kind !== "manga" && (videoGenresMap[v.id] ?? []).includes("アニメ")
-      ).length,
-    [videos, videoGenresMap]
-  );
-
-  const mangaCount = useMemo(
-    () =>
-      videos.filter(
-        (v) => v.kind === "manga" || (videoGenresMap[v.id] ?? []).includes("漫画")
-      ).length,
-    [videos, videoGenresMap]
-  );
 
   const activeFilterCount =
     (categoryTab !== "all" ? 1 : 0) +
@@ -2515,24 +2667,23 @@ export default function VaultStreamApp() {
       .slice(0, 10);
   }, [videos, recProgressSnapshot]);
 
-  // Pre-computed O(1) lookup index for search haystack, timestamps, and normalized series titles (eliminates O(N*logN) Date/string work!)
-  const videoIndexMap = useMemo(() => {
+  // Static O(1) lookup index depending ONLY on [videos] (never rebuilds on genre/tag edits!)
+  const staticVideoMetaMap = useMemo(() => {
     const map = new Map<
       string,
-      { haystack: string; createdMs: number; normTitle: string }
+      { baseSearch: string; createdMs: number; normTitle: string }
     >();
     for (const v of videos) {
       if (!v || !v.id) continue;
       const safeTitle = typeof v.title === "string" ? v.title : "";
-      const genres = videoGenresMap[v.id] ?? EMPTY_STRING_ARRAY;
-      const haystack = `${safeTitle} ${v.sourceFileName ?? ""} ${genres.join(" ")}`.toLowerCase();
+      const baseSearch = `${safeTitle} ${v.sourceFileName ?? ""}`.toLowerCase();
       const parsedMs = v.createdAt ? Date.parse(v.createdAt) : NaN;
       const createdMs = Number.isFinite(parsedMs) ? parsedMs : 0;
       const normTitle = normalizeCrossMediaTitle(safeTitle) || v.id;
-      map.set(v.id, { haystack, createdMs, normTitle });
+      map.set(v.id, { baseSearch, createdMs, normTitle });
     }
     return map;
-  }, [videos, videoGenresMap]);
+  }, [videos]);
 
   // YouTube-style personalized recommendation ranker (uses recProgressSnapshot so playback doesn't thrash Home)
   const recommendationData = useMemo(() => {
@@ -2556,7 +2707,7 @@ export default function VaultStreamApp() {
           genreDocFreq.set(g, (genreDocFreq.get(g) ?? 0) + 1);
         }
       }
-      seriesKeyById.set(v.id, videoIndexMap.get(v.id)?.normTitle ?? v.id);
+      seriesKeyById.set(v.id, staticVideoMetaMap.get(v.id)?.normTitle ?? v.id);
     }
 
     // 1. Build taste affinity profile from favorites, watch completion, recency, repeat plays, custom thumbnails
@@ -2630,17 +2781,53 @@ export default function VaultStreamApp() {
       idfGenreScore.set(g, raw * idf);
     }
 
+    // Single-pass top-4 TF-IDF sum (zero per-video array allocations or sorts!)
+    const matchInfoById = new Map<
+      string,
+      { matchSum: number; bestCreatorTag: string | null; bestNormalTag: string | null }
+    >();
     let maxRawMatch = 0;
     for (const v of videos) {
       const tags = tagsById.get(v.id) ?? EMPTY_STRING_ARRAY;
-      const contributions: number[] = [];
+      let t1 = 0;
+      let t2 = 0;
+      let t3 = 0;
+      let t4 = 0;
+      let bestCreatorTag: string | null = null;
+      let bestCreatorW = 0;
+      let bestNormalTag: string | null = null;
+      let bestNormalW = 0;
       for (const g of tags) {
-        const w = idfGenreScore.get(g);
-        if (w) contributions.push(w);
+        const w = idfGenreScore.get(g) ?? 0;
+        if (w <= 0) continue;
+        if (w > t1) {
+          t4 = t3;
+          t3 = t2;
+          t2 = t1;
+          t1 = w;
+        } else if (w > t2) {
+          t4 = t3;
+          t3 = t2;
+          t2 = w;
+        } else if (w > t3) {
+          t4 = t3;
+          t3 = w;
+        } else if (w > t4) {
+          t4 = w;
+        }
+        if (isCreatorOrStudioGenre(g)) {
+          if (w > bestCreatorW) {
+            bestCreatorW = w;
+            bestCreatorTag = g;
+          }
+        } else if (w > bestNormalW) {
+          bestNormalW = w;
+          bestNormalTag = g;
+        }
       }
-      contributions.sort((a, b) => b - a);
-      const topSum = contributions.slice(0, 4).reduce((s, x) => s + x, 0);
-      if (topSum > maxRawMatch) maxRawMatch = topSum;
+      const matchSum = t1 + t2 + t3 + t4;
+      if (matchSum > maxRawMatch) maxRawMatch = matchSum;
+      matchInfoById.set(v.id, { matchSum, bestCreatorTag, bestNormalTag });
     }
 
     const maxCatAff = Math.max(catAffinity.anime, catAffinity.manga, catAffinity.real);
@@ -2675,21 +2862,10 @@ export default function VaultStreamApp() {
       const isInProgress = !isUnwatched && !isFinished;
       const hoursSinceWatch = prog?.updatedAt ? (nowMs - prog.updatedAt) / 3600000 : Infinity;
 
-      let bestCreatorTag: { tag: string; w: number } | null = null;
-      let bestNormalTag: { tag: string; w: number } | null = null;
-      const contribVals: number[] = [];
-      for (const g of tags) {
-        const w = idfGenreScore.get(g) ?? 0;
-        if (w <= 0) continue;
-        contribVals.push(w);
-        if (isCreatorOrStudioGenre(g)) {
-          if (!bestCreatorTag || w > bestCreatorTag.w) bestCreatorTag = { tag: g, w };
-        } else {
-          if (!bestNormalTag || w > bestNormalTag.w) bestNormalTag = { tag: g, w };
-        }
-      }
-      contribVals.sort((a, b) => b - a);
-      const matchSum = contribVals.slice(0, 4).reduce((s, x) => s + x, 0);
+      const matchInfo = matchInfoById.get(v.id);
+      const matchSum = matchInfo?.matchSum ?? 0;
+      const bestCreatorTag = matchInfo?.bestCreatorTag ?? null;
+      const bestNormalTag = matchInfo?.bestNormalTag ?? null;
       const tastePts = maxRawMatch > 0 ? (matchSum / maxRawMatch) * 48 : 0;
 
       const seriesBest = seriesAffinity.get(sk) ?? 0;
@@ -2730,7 +2906,7 @@ export default function VaultStreamApp() {
       if (hasCustomThumb) qualityPts += 2.5;
       if (getContentGenresOnly(tags).length >= 2) qualityPts += 3;
 
-      const createdMs = videoIndexMap.get(v.id)?.createdMs ?? 0;
+      const createdMs = staticVideoMetaMap.get(v.id)?.createdMs ?? 0;
       const ageCreatedDays =
         createdMs > 0 ? Math.max(0, (nowMs - createdMs) / 86400000) : 999;
       const freshnessPts =
@@ -2751,10 +2927,10 @@ export default function VaultStreamApp() {
       } else if (seriesPts >= 14) {
         reason = v.kind === "manga" ? "視聴アニメの原作" : "漫画のアニメ版";
       } else if (bestCreatorTag && tastePts >= 12) {
-        const shortCreator = bestCreatorTag.tag.replace(/^(制作|作者|ブランド|サークル):/, "");
+        const shortCreator = bestCreatorTag.replace(/^(制作|作者|ブランド|サークル):/, "");
         reason = `注目: ${shortCreator}`;
       } else if (bestNormalTag && tastePts >= 10) {
-        reason = `好み: #${bestNormalTag.tag}`;
+        reason = `好み: #${bestNormalTag}`;
       } else if ((isFav || isMasterpiece) && hoursSinceWatch >= 12) {
         reason = isMasterpiece ? "神回・お気に入り" : "お気に入り再注目";
       } else if (ageCreatedDays <= 7) {
@@ -2808,7 +2984,7 @@ export default function VaultStreamApp() {
   }, [
     videos,
     videoGenresMap,
-    videoIndexMap,
+    staticVideoMetaMap,
     userMetaMap,
     recProgressSnapshot,
     crossMedia,
@@ -2864,7 +3040,10 @@ export default function VaultStreamApp() {
       .filter(Boolean);
     if (rawTokens.length > 0) {
       list = list.filter((v) => {
-        const haystack = videoIndexMap.get(v.id)?.haystack ?? "";
+        const base = staticVideoMetaMap.get(v.id)?.baseSearch ?? "";
+        const gList = videoGenresMap[v.id] ?? EMPTY_STRING_ARRAY;
+        const haystack =
+          gList.length > 0 ? `${base} ${gList.join(" ").toLowerCase()}` : base;
         return rawTokens.every((token) => {
           if (token.startsWith("-") && token.length > 1) {
             return !haystack.includes(token.slice(1));
@@ -2904,7 +3083,10 @@ export default function VaultStreamApp() {
         case "random":
           return seededOrderHash(a.id, homeShuffleSeed) - seededOrderHash(b.id, homeShuffleSeed);
         case "oldest":
-          return (videoIndexMap.get(a.id)?.createdMs ?? 0) - (videoIndexMap.get(b.id)?.createdMs ?? 0);
+          return (
+            (staticVideoMetaMap.get(a.id)?.createdMs ?? 0) -
+            (staticVideoMetaMap.get(b.id)?.createdMs ?? 0)
+          );
         case "title_asc":
           return JA_TITLE_COLLATOR.compare(a.title, b.title);
         case "title_desc":
@@ -2922,7 +3104,10 @@ export default function VaultStreamApp() {
           );
         case "newest":
         default:
-          return (videoIndexMap.get(b.id)?.createdMs ?? 0) - (videoIndexMap.get(a.id)?.createdMs ?? 0);
+          return (
+            (staticVideoMetaMap.get(b.id)?.createdMs ?? 0) -
+            (staticVideoMetaMap.get(a.id)?.createdMs ?? 0)
+          );
       }
     });
 
@@ -2934,7 +3119,7 @@ export default function VaultStreamApp() {
     userMetaMap,
     progressForFilter,
     deferredSearchQuery,
-    videoIndexMap,
+    staticVideoMetaMap,
     videoGenresMap,
     onlyUncategorized,
     selectedGenres,
@@ -2943,11 +3128,6 @@ export default function VaultStreamApp() {
     homeShuffleSeed,
     recommendationData.rankById,
   ]);
-
-  const totalLibraryBytes = useMemo(
-    () => videos.reduce((sum, v) => sum + (v.sizeBytes ?? 0), 0),
-    [videos]
-  );
 
   // Gentle background low-priority thumbnail pre-warmer (capped to 40 next items / 2 streams to keep iPad 60fps!)
   useEffect(() => {
@@ -3079,7 +3259,7 @@ export default function VaultStreamApp() {
       if (item.kind !== "hls" && item.kind !== "manga") return false;
       if (item.encrypted && !masterKey) return false;
       seen.add(item.id);
-      const p = progressMap[item.id];
+      const p = progressMapRef.current[item.id];
       const resumeSec =
         p &&
         p.currentTime > 3 &&
@@ -3110,8 +3290,11 @@ export default function VaultStreamApp() {
         cursor += 1;
         if (idx >= targets.length) break;
         const { item, resumeSec } = targets[idx];
-        prewarmVideoForInstantPlay(item, accessToken, masterKey, resumeSec, "low");
-        await new Promise((r) => setTimeout(r, 120));
+        await prewarmVideoForInstantPlay(item, accessToken, masterKey, resumeSec, "low").catch(
+          () => undefined
+        );
+        if (cancelled) break;
+        await new Promise((r) => setTimeout(r, 150));
       }
     };
 
@@ -3119,7 +3302,7 @@ export default function VaultStreamApp() {
       if (!cancelled && !isMainSegmentLoading()) {
         Promise.all(Array.from({ length: 2 }, () => worker())).catch(() => undefined);
       }
-    }, 450);
+    }, 1800);
 
     return () => {
       cancelled = true;
@@ -3134,7 +3317,6 @@ export default function VaultStreamApp() {
     cacheBuildState.running,
     continueWatchingVideos,
     displayedVideos,
-    progressMap,
   ]);
 
   const { seriesVideos, nextSeriesVideo, relatedVideos } = useMemo(() => {
@@ -3599,7 +3781,7 @@ export default function VaultStreamApp() {
   return (
     <div className="min-h-screen bg-[#0b0b0e] pb-24 text-zinc-100 md:pb-12">
       {/* Top YouTube + File-Explorer Search Header */}
-      <header className="sticky top-0 z-30 border-b border-zinc-800/80 bg-[#0b0b0e]/95 pt-[env(safe-area-inset-top)] backdrop-blur-xl">
+      <header className="sticky top-0 z-30 border-b border-zinc-800/80 bg-[#0b0b0e]/95 pt-[env(safe-area-inset-top)]">
         <div className="flex items-center justify-between gap-2 px-3 py-2.5 sm:gap-4 sm:px-5">
           {/* Left: Menu & Brand */}
           <div className="flex shrink-0 items-center gap-2 sm:gap-3">
@@ -4072,7 +4254,7 @@ export default function VaultStreamApp() {
         <div className="flex">
           {/* Desktop YouTube-style Left Sidebar */}
           <aside
-            className={`sticky top-[57px] hidden h-[calc(100vh-57px)] shrink-0 flex-col border-r border-zinc-800/70 bg-[#0b0b0e] transition-all md:flex ${
+            className={`sticky top-[57px] hidden h-[calc(100vh-57px)] shrink-0 flex-col border-r border-zinc-800/70 bg-[#0b0b0e] transition-[width] duration-200 md:flex ${
               sidebarExpanded ? "w-56 px-3 py-4" : "w-[72px] items-center px-2 py-4"
             }`}
           >
@@ -5247,7 +5429,7 @@ export default function VaultStreamApp() {
 
       {/* Floating Bulk Genre Assignment Bar */}
       {accessToken && selectionMode && (
-        <div className="fixed bottom-16 left-3 right-3 z-40 mx-auto max-w-4xl rounded-2xl border border-zinc-700 bg-zinc-950/95 p-3.5 shadow-2xl shadow-black/80 backdrop-blur-xl md:bottom-5">
+        <div className="fixed bottom-16 left-3 right-3 z-40 mx-auto max-w-4xl rounded-2xl border border-zinc-700 bg-zinc-950/95 p-3.5 shadow-2xl shadow-black/80 md:bottom-5">
           <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5">
             <div className="flex items-center gap-2 text-xs">
               <span className="rounded-full bg-zinc-100 px-2.5 py-0.5 font-bold text-zinc-950">
@@ -5402,7 +5584,7 @@ export default function VaultStreamApp() {
 
       {/* Mobile Bottom Navigation */}
       {accessToken && (!vaultConfig || masterKey) && (
-        <nav className="fixed bottom-0 left-0 right-0 z-30 flex items-center justify-around border-t border-zinc-800/90 bg-[#0b0b0e]/95 px-2 pt-1.5 pb-[max(0.375rem,env(safe-area-inset-bottom))] backdrop-blur-xl md:hidden">
+        <nav className="fixed bottom-0 left-0 right-0 z-30 flex items-center justify-around border-t border-zinc-800/90 bg-[#0b0b0e]/95 px-2 pt-1.5 pb-[max(0.375rem,env(safe-area-inset-bottom))] md:hidden">
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = navSection === item.id;
@@ -5428,7 +5610,7 @@ export default function VaultStreamApp() {
 
       {/* Queue Toast Notification */}
       {queueToast && (
-        <div className="pointer-events-none fixed left-1/2 top-16 z-[60] -translate-x-1/2 rounded-full border border-indigo-500/40 bg-zinc-950/95 px-4 py-2 text-xs font-semibold text-indigo-200 shadow-2xl backdrop-blur-xl">
+        <div className="pointer-events-none fixed left-1/2 top-16 z-[60] -translate-x-1/2 rounded-full border border-indigo-500/40 bg-zinc-950/95 px-4 py-2 text-xs font-semibold text-indigo-200 shadow-2xl">
           <span className="inline-flex items-center gap-1.5">
             <ListMusic className="h-3.5 w-3.5 text-indigo-400" />
             {queueToast}
@@ -5442,7 +5624,7 @@ export default function VaultStreamApp() {
         queue.length > 0 &&
         !activeVideo &&
         !activeManga && (
-          <div className="fixed bottom-20 right-3 z-40 flex items-center gap-1.5 rounded-full border border-indigo-500/45 bg-zinc-950/95 py-1.5 pl-3.5 pr-1.5 shadow-2xl shadow-black/70 backdrop-blur-xl md:bottom-5 md:right-5">
+          <div className="fixed bottom-20 right-3 z-40 flex items-center gap-1.5 rounded-full border border-indigo-500/45 bg-zinc-950/95 py-1.5 pl-3.5 pr-1.5 shadow-2xl shadow-black/70 md:bottom-5 md:right-5">
             <button
               type="button"
               onClick={() => {

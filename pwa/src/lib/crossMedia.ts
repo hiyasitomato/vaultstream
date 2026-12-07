@@ -18,7 +18,10 @@ export interface SeriesAndRelatedResult {
   relatedVideos: VaultVideoItem[];
 }
 
+const KATAKANA_RE = /[\u30a1-\u30f6]/;
+
 function toHiragana(input: string): string {
+  if (!KATAKANA_RE.test(input)) return input;
   let out = "";
   for (let i = 0; i < input.length; i += 1) {
     const code = input.charCodeAt(i);
@@ -67,52 +70,53 @@ const JA_NATURAL_COLLATOR = new Intl.Collator("ja", {
   sensitivity: "base",
 });
 
+const ROMAN_TABLE: Record<string, number> = {
+  I: 1,
+  II: 2,
+  III: 3,
+  IV: 4,
+  V: 5,
+  VI: 6,
+  VII: 7,
+  VIII: 8,
+  IX: 9,
+  X: 10,
+  XI: 11,
+  XII: 12,
+};
+
 function romanToInt(raw: string): number | null {
-  const s = raw.toUpperCase().trim();
-  const table: Record<string, number> = {
-    I: 1,
-    II: 2,
-    III: 3,
-    IV: 4,
-    V: 5,
-    VI: 6,
-    VII: 7,
-    VIII: 8,
-    IX: 9,
-    X: 10,
-    XI: 11,
-    XII: 12,
-  };
-  return table[s] ?? null;
+  return ROMAN_TABLE[raw.toUpperCase().trim()] ?? null;
 }
 
+const KANJI_NUM_MAP: Record<string, number> = {
+  零: 0,
+  〇: 0,
+  一: 1,
+  壱: 1,
+  二: 2,
+  弐: 2,
+  三: 3,
+  参: 3,
+  四: 4,
+  五: 5,
+  六: 6,
+  七: 7,
+  八: 8,
+  九: 9,
+  十: 10,
+};
+
 function kanjiNumToInt(raw: string): number | null {
-  const map: Record<string, number> = {
-    零: 0,
-    〇: 0,
-    一: 1,
-    壱: 1,
-    二: 2,
-    弐: 2,
-    三: 3,
-    参: 3,
-    四: 4,
-    五: 5,
-    六: 6,
-    七: 7,
-    八: 8,
-    九: 9,
-    十: 10,
-  };
-  if (raw in map) return map[raw];
-  if (raw.startsWith("十") && raw.length === 2 && raw[1] in map) {
-    return 10 + map[raw[1]];
+  if (raw in KANJI_NUM_MAP) return KANJI_NUM_MAP[raw];
+  if (raw.startsWith("十") && raw.length === 2 && raw[1] in KANJI_NUM_MAP) {
+    return 10 + KANJI_NUM_MAP[raw[1]];
   }
   const tenIdx = raw.indexOf("十");
-  if (tenIdx === 1 && raw[0] in map) {
-    const tens = map[raw[0]] * 10;
+  if (tenIdx === 1 && raw[0] in KANJI_NUM_MAP) {
+    const tens = KANJI_NUM_MAP[raw[0]] * 10;
     if (raw.length === 2) return tens;
-    if (raw.length === 3 && raw[2] in map) return tens + map[raw[2]];
+    if (raw.length === 3 && raw[2] in KANJI_NUM_MAP) return tens + KANJI_NUM_MAP[raw[2]];
   }
   return null;
 }
@@ -224,6 +228,31 @@ function getCleanSeriesBadge(title: string): string | null {
   return lower;
 }
 
+interface ParsedTitleMeta {
+  base: string;
+  norm: string;
+  badge: string | null;
+}
+
+const parsedTitleMetaCache = new Map<string, ParsedTitleMeta>();
+const MAX_PARSED_TITLE_CACHE = 4000;
+
+function getParsedTitleMeta(title: string): ParsedTitleMeta {
+  const safe = typeof title === "string" ? title : "";
+  const cached = parsedTitleMetaCache.get(safe);
+  if (cached) return cached;
+  const meta: ParsedTitleMeta = {
+    base: extractSeriesBaseTitle(safe),
+    norm: normalizeCrossMediaTitle(safe),
+    badge: getCleanSeriesBadge(safe),
+  };
+  if (parsedTitleMetaCache.size >= MAX_PARSED_TITLE_CACHE) {
+    parsedTitleMetaCache.clear();
+  }
+  parsedTitleMetaCache.set(safe, meta);
+  return meta;
+}
+
 function isSameSeriesCandidate(
   active: VaultVideoItem,
   cand: VaultVideoItem,
@@ -231,9 +260,7 @@ function isSameSeriesCandidate(
   normActive: string,
   badgeActive: string | null
 ): boolean {
-  const baseCand = extractSeriesBaseTitle(cand.title);
-  const normCand = normalizeCrossMediaTitle(cand.title);
-  const badgeCand = getCleanSeriesBadge(cand.title);
+  const { base: baseCand, norm: normCand, badge: badgeCand } = getParsedTitleMeta(cand.title);
 
   if (badgeActive && badgeCand && badgeActive === badgeCand) {
     return true;
@@ -268,6 +295,12 @@ let lcsCurrBuf = new Uint16Array(128);
 
 function longestCommonSubstringLen(a: string, b: string): number {
   if (!a || !b) return 0;
+  // Ensure `b` is always the shorter string for minimal DP buffer width
+  if (b.length > a.length) {
+    const swap = a;
+    a = b;
+    b = swap;
+  }
   let best = 0;
   const n = a.length;
   const m = b.length;
@@ -277,9 +310,8 @@ function longestCommonSubstringLen(a: string, b: string): number {
     lcsPrevBuf = new Uint16Array(nextSize);
     lcsCurrBuf = new Uint16Array(nextSize);
   }
-  // Compact 1D DP with reusable buffers (zero per-call typed array allocations)
   lcsPrevBuf.fill(0, 0, needed);
-  lcsCurrBuf.fill(0, 0, needed);
+  lcsCurrBuf[0] = 0;
   for (let i = 1; i <= n; i += 1) {
     const ca = a.charCodeAt(i - 1);
     for (let j = 1; j <= m; j += 1) {
@@ -294,6 +326,7 @@ function longestCommonSubstringLen(a: string, b: string): number {
     const tmp = lcsPrevBuf;
     lcsPrevBuf = lcsCurrBuf;
     lcsCurrBuf = tmp;
+    lcsCurrBuf[0] = 0;
   }
   return best;
 }
@@ -308,7 +341,21 @@ export function computeCrossMediaScore(normA: string, normB: string): number {
     return 90;
   }
 
-  const lcs = longestCommonSubstringLen(normA, normB);
+  // O(1) fast-reject: LCS must be >= 5 to return > 0, so a 5+ char match MUST contain
+  // at least one of the non-overlapping 3-char slices spaced every 3 chars!
+  if (shorter.length < 5) return 0;
+  let hasSharedTri = false;
+  for (let i = 0; i <= shorter.length - 3; i += 3) {
+    if (longer.includes(shorter.slice(i, i + 3))) {
+      hasSharedTri = true;
+      break;
+    }
+  }
+  if (!hasSharedTri && !longer.includes(shorter.slice(shorter.length - 3))) {
+    return 0;
+  }
+
+  const lcs = longestCommonSubstringLen(shorter, longer);
   const minLen = shorter.length;
   if (lcs >= 7) {
     return 85;

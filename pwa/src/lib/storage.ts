@@ -205,6 +205,47 @@ export function clearAuthSession(): void {
 }
 
 let cachedProgressMap: Record<string, PlaybackProgress> | null = null;
+let cachedUserData: SyncedVaultUserData | null = null;
+let pendingProgressFlushTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingUserDataFlushTimer: ReturnType<typeof setTimeout> | null = null;
+let flushListenersAttached = false;
+
+function flushPendingStorageWrites(): void {
+  if (typeof window === "undefined") return;
+  if (pendingProgressFlushTimer !== null) {
+    clearTimeout(pendingProgressFlushTimer);
+    pendingProgressFlushTimer = null;
+    if (cachedProgressMap) {
+      try {
+        window.localStorage.setItem(PROGRESS_KEY, JSON.stringify(cachedProgressMap));
+      } catch {
+        // Ignore
+      }
+    }
+  }
+  if (pendingUserDataFlushTimer !== null) {
+    clearTimeout(pendingUserDataFlushTimer);
+    pendingUserDataFlushTimer = null;
+    if (cachedUserData) {
+      try {
+        window.localStorage.setItem(USER_DATA_KEY, JSON.stringify(cachedUserData));
+      } catch {
+        // Ignore
+      }
+    }
+  }
+}
+
+function ensureFlushListeners(): void {
+  if (flushListenersAttached || typeof window === "undefined") return;
+  flushListenersAttached = true;
+  window.addEventListener("pagehide", flushPendingStorageWrites);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") {
+      flushPendingStorageWrites();
+    }
+  });
+}
 
 export function loadAllProgress(): Record<string, PlaybackProgress> {
   if (typeof window === "undefined") return {};
@@ -215,7 +256,11 @@ export function loadAllProgress(): Record<string, PlaybackProgress> {
       cachedProgressMap = {};
       return {};
     }
-    cachedProgressMap = JSON.parse(raw) as Record<string, PlaybackProgress>;
+    const parsed = JSON.parse(raw);
+    cachedProgressMap =
+      parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, PlaybackProgress>)
+        : {};
     return { ...cachedProgressMap };
   } catch {
     return {};
@@ -225,6 +270,10 @@ export function loadAllProgress(): Record<string, PlaybackProgress> {
 export function saveAllProgress(all: Record<string, PlaybackProgress>): void {
   cachedProgressMap = { ...all };
   if (typeof window === "undefined") return;
+  if (pendingProgressFlushTimer !== null) {
+    clearTimeout(pendingProgressFlushTimer);
+    pendingProgressFlushTimer = null;
+  }
   try {
     window.localStorage.setItem(PROGRESS_KEY, JSON.stringify(all));
   } catch {
@@ -272,11 +321,19 @@ export function saveVideoProgress(
   all[videoId] = next;
   cachedProgressMap = all;
   if (typeof window !== "undefined") {
-    try {
-      window.localStorage.setItem(PROGRESS_KEY, JSON.stringify(all));
-    } catch {
-      // Ignore
+    ensureFlushListeners();
+    if (pendingProgressFlushTimer !== null) {
+      clearTimeout(pendingProgressFlushTimer);
     }
+    pendingProgressFlushTimer = setTimeout(() => {
+      pendingProgressFlushTimer = null;
+      if (!cachedProgressMap) return;
+      try {
+        window.localStorage.setItem(PROGRESS_KEY, JSON.stringify(cachedProgressMap));
+      } catch {
+        // Ignore
+      }
+    }, 800);
   }
   return next;
 }
@@ -293,11 +350,12 @@ export function createDefaultUserData(): SyncedVaultUserData {
 
 export function loadLocalUserData(): SyncedVaultUserData {
   if (typeof window === "undefined") return createDefaultUserData();
+  if (cachedUserData) return cachedUserData;
   try {
     const raw = window.localStorage.getItem(USER_DATA_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<SyncedVaultUserData>;
-      return {
+      cachedUserData = {
         version: 1,
         updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : 0,
         customGenresUpdatedAt:
@@ -314,6 +372,7 @@ export function loadLocalUserData(): SyncedVaultUserData {
         queueIndex: typeof parsed.queueIndex === "number" ? parsed.queueIndex : undefined,
         queueUpdatedAt: typeof parsed.queueUpdatedAt === "number" ? parsed.queueUpdatedAt : undefined,
       };
+      return cachedUserData;
     }
 
     // Migrate legacy v1 data if present
@@ -380,16 +439,21 @@ export function mergeSyncedUserData(
     const secondary = pickLocal ? rMeta : lMeta;
 
     // Pick thumbnail metadata independently by thumbnailUpdatedAt so unrelated edits never clobber custom thumbnails
-    const lThumbTs = lMeta.thumbnailUpdatedAt ? Date.parse(lMeta.thumbnailUpdatedAt) || 0 : 0;
-    const rThumbTs = rMeta.thumbnailUpdatedAt ? Date.parse(rMeta.thumbnailUpdatedAt) || 0 : 0;
-    const thumbSource =
-      lThumbTs > 0 || rThumbTs > 0
-        ? lThumbTs >= rThumbTs
-          ? lMeta
-          : rMeta
-        : primary.thumbnailTimeSec != null
-          ? primary
-          : secondary;
+    let thumbSource: VideoUserMeta;
+    if (lMeta.thumbnailUpdatedAt === rMeta.thumbnailUpdatedAt) {
+      thumbSource = primary.thumbnailTimeSec != null ? primary : secondary;
+    } else {
+      const lThumbTs = lMeta.thumbnailUpdatedAt ? Date.parse(lMeta.thumbnailUpdatedAt) || 0 : 0;
+      const rThumbTs = rMeta.thumbnailUpdatedAt ? Date.parse(rMeta.thumbnailUpdatedAt) || 0 : 0;
+      thumbSource =
+        lThumbTs > 0 || rThumbTs > 0
+          ? lThumbTs >= rThumbTs
+            ? lMeta
+            : rMeta
+          : primary.thumbnailTimeSec != null
+            ? primary
+            : secondary;
+    }
 
     const mergedEntry: VideoUserMeta = {
       ...primary,
@@ -415,13 +479,13 @@ export function mergeSyncedUserData(
 
   const finalVideoMeta = videoMetaChanged ? mergedVideoMeta : localMetaMap;
 
-  // 2. Custom genres merge: preserve local.customGenres reference when unchanged!
+  // 2. Custom genres merge: preserve local.customGenres reference when unchanged (prevents memo bust across all cards!)
   const lGenresTs = local.customGenresUpdatedAt ?? 0;
   const rGenresTs = remote.customGenresUpdatedAt ?? 0;
-  let mergedCustomGenres: CustomGenreDef[];
+  let candidateGenres: CustomGenreDef[];
   if (lGenresTs > 0 || rGenresTs > 0) {
-    mergedCustomGenres =
-      lGenresTs >= rGenresTs ? local.customGenres ?? [] : [...(remote.customGenres ?? [])];
+    candidateGenres =
+      lGenresTs >= rGenresTs ? local.customGenres ?? [] : remote.customGenres ?? [];
   } else {
     const primaryGenres = preferRemoteGlobal
       ? remote.customGenres ?? []
@@ -429,15 +493,17 @@ export function mergeSyncedUserData(
     const secondaryGenres = preferRemoteGlobal
       ? local.customGenres ?? []
       : remote.customGenres ?? [];
-    mergedCustomGenres =
-      primaryGenres.length > 0
-        ? primaryGenres === local.customGenres
-          ? local.customGenres
-          : [...primaryGenres]
-        : secondaryGenres === local.customGenres
-          ? local.customGenres
-          : [...secondaryGenres];
+    candidateGenres = primaryGenres.length > 0 ? primaryGenres : secondaryGenres;
   }
+  const localGenresArr = local.customGenres ?? [];
+  const sameAsLocalGenres =
+    candidateGenres === localGenresArr ||
+    (candidateGenres.length === localGenresArr.length &&
+      candidateGenres.every(
+        (g, idx) =>
+          g.name === localGenresArr[idx]?.name && g.color === localGenresArr[idx]?.color
+      ));
+  const mergedCustomGenres = sameAsLocalGenres ? localGenresArr : [...candidateGenres];
 
   // 3. Progress merge (already per-video newest timestamp)
   const mergedProgress = mergeProgressMaps(local.progress ?? {}, remote.progress);
@@ -471,13 +537,34 @@ export function mergeSyncedUserData(
   };
 }
 
-export function saveLocalUserData(data: SyncedVaultUserData): void {
+export function saveLocalUserData(data: SyncedVaultUserData, immediate = false): void {
+  cachedUserData = data;
   if (typeof window === "undefined") return;
-  try {
-    window.localStorage.setItem(USER_DATA_KEY, JSON.stringify(data));
-  } catch {
-    // Ignore
+  if (immediate) {
+    if (pendingUserDataFlushTimer !== null) {
+      clearTimeout(pendingUserDataFlushTimer);
+      pendingUserDataFlushTimer = null;
+    }
+    try {
+      window.localStorage.setItem(USER_DATA_KEY, JSON.stringify(data));
+    } catch {
+      // Ignore
+    }
+    return;
   }
+  ensureFlushListeners();
+  if (pendingUserDataFlushTimer !== null) {
+    clearTimeout(pendingUserDataFlushTimer);
+  }
+  pendingUserDataFlushTimer = setTimeout(() => {
+    pendingUserDataFlushTimer = null;
+    if (!cachedUserData) return;
+    try {
+      window.localStorage.setItem(USER_DATA_KEY, JSON.stringify(cachedUserData));
+    } catch {
+      // Ignore
+    }
+  }, 600);
 }
 
 export function getSavedClientIdOverride(): string {

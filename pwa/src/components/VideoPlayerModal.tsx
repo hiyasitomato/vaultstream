@@ -61,10 +61,11 @@ import {
   abortLowPriorityPrefetches,
   createCachedDriveFragmentLoader,
   hasSegmentCache,
+  isMainSegmentLoading,
   prefetchSegmentUrl,
 } from "@/lib/segmentCache";
 import { acquireBodyScrollLock } from "@/lib/bodyScrollLock";
-import { getAllCachedKeys } from "@/lib/thumbDb";
+import { warmDiskKeyIndex } from "@/lib/thumbDb";
 import { saveVideoProgress } from "@/lib/storage";
 import type {
   CustomGenreDef,
@@ -400,11 +401,12 @@ export default function VideoPlayerModal({
   const [mangaPickerOpen, setMangaPickerOpen] = useState(false);
   const [mangaPickerQuery, setMangaPickerQuery] = useState("");
   const pickableManga = useMemo(() => {
+    if (!mangaPickerOpen) return [];
     const q = mangaPickerQuery.trim().toLowerCase();
     return allVideos
       .filter((v) => v.kind === "manga")
       .filter((v) => (!q ? true : v.title.toLowerCase().includes(q)));
-  }, [allVideos, mangaPickerQuery]);
+  }, [mangaPickerOpen, allVideos, mangaPickerQuery]);
 
   // Below-player YouTube discovery feed state (progressive render + fresh random order per video!)
   const [browseQuery, setBrowseQuery] = useState("");
@@ -699,9 +701,8 @@ export default function VideoPlayerModal({
     checkNativePipSupport,
   ]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Load cached poster immediately & encrypted storyboard sprite sheet
+  // Reset UI & scrub state ONLY when switching to a different video (never on OAuth token refresh!)
   useEffect(() => {
-    let active = true;
     setCurrentTimeSec(0);
     setDurationSec(video.duration || 0);
     setHoverSeekRatio(null);
@@ -721,11 +722,21 @@ export default function VideoPlayerModal({
       previewHlsRef.current = null;
     }
     if (previewVideoRef.current) {
+      previewVideoRef.current.onseeked = null;
+      previewVideoRef.current.onloadeddata = null;
+      previewVideoRef.current.oncanplay = null;
+      previewVideoRef.current.onloadedmetadata = null;
       previewVideoRef.current.removeAttribute("src");
       previewVideoRef.current.load();
     }
     setVisibleBrowseCount(12);
     setBrowseShuffleSeed(Math.floor(Math.random() * 0x7fffffff));
+  }, [video.id, video.duration]);
+
+  // Load cached poster immediately & encrypted storyboard sprite sheet
+  useEffect(() => {
+    let active = true;
+    const tokenNow = accessTokenRef.current;
 
     if (video.thumbnailFileId) {
       const syncPoster = getSyncCachedThumbnailUrl(
@@ -736,7 +747,7 @@ export default function VideoPlayerModal({
       if (syncPoster) setPosterUrl(syncPoster);
       driveFetchCachedThumbnailUrl(
         video.thumbnailFileId,
-        accessToken,
+        tokenNow,
         Boolean(video.encrypted),
         masterKey,
         video.thumbnailModifiedTime,
@@ -762,7 +773,7 @@ export default function VideoPlayerModal({
 
     driveFetchCachedThumbnailUrl(
       video.spriteFileId,
-      accessToken,
+      tokenNow,
       Boolean(video.encrypted),
       masterKey,
       undefined,
@@ -784,8 +795,6 @@ export default function VideoPlayerModal({
     video.thumbnailModifiedTime,
     video.spriteFileId,
     video.encrypted,
-    video.duration,
-    accessToken,
     masterKey,
   ]);
 
@@ -815,6 +824,7 @@ export default function VideoPlayerModal({
     img.src = spriteUrl;
     return () => {
       active = false;
+      img.onload = null;
     };
   }, [spriteUrl]);
 
@@ -895,20 +905,52 @@ export default function VideoPlayerModal({
       clearTimeout(previewSeekTimerRef.current);
       previewSeekTimerRef.current = null;
     }
-    if (isMiniMode) {
-      pendingPreviewSecRef.current = null;
+    const destroyPreviewHls = () => {
       if (previewHlsRef.current) {
         previewHlsRef.current.destroy();
         previewHlsRef.current = null;
       }
+      if (previewVideoRef.current) {
+        previewVideoRef.current.onseeked = null;
+        previewVideoRef.current.onloadeddata = null;
+        previewVideoRef.current.oncanplay = null;
+        previewVideoRef.current.onloadedmetadata = null;
+      }
       previewAttachedUrlRef.current = null;
       setPreviewSyncedSec(null);
+    };
+
+    // Never spawn a 2nd full-HD MSE decoder on iPad/mobile or while live-scrubbing the main video!
+    const isConstrained =
+      typeof navigator !== "undefined" &&
+      (/iPad|iPhone|iPod|Android|Mobile/i.test(navigator.userAgent || "") ||
+        (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1));
+    if (
+      isMiniMode ||
+      isConstrained ||
+      isDraggingSeekRef.current ||
+      isDraggingZoomSeekRef.current ||
+      Boolean(swipeScrubState)
+    ) {
+      pendingPreviewSecRef.current = null;
+      if (isMiniMode || isConstrained) {
+        destroyPreviewHls();
+      } else if (previewHlsRef.current) {
+        previewHlsRef.current.stopLoad();
+      }
       return;
     }
     if (hoverSeekRatio === null || durationSec <= 0) {
       pendingPreviewSecRef.current = null;
       if (previewHlsRef.current) {
         previewHlsRef.current.stopLoad();
+        // Release the 2nd MSE decoder & buffer after 4s of hover inactivity
+        previewSeekTimerRef.current = setTimeout(() => {
+          previewSeekTimerRef.current = null;
+          if (pendingPreviewSecRef.current === null) {
+            destroyPreviewHls();
+          }
+        }, 4000);
       }
       return;
     }
@@ -1006,19 +1048,19 @@ export default function VideoPlayerModal({
 
         if (srcInfo.kind === "hls" && Hls.isSupported()) {
           const pHls = new Hls({
-            enableWorker: true,
+            enableWorker: false,
             progressive: false,
             enableSoftwareAES: false,
             lowLatencyMode: false,
             autoStartLoad: true,
             startPosition: wantedSec,
-            maxBufferLength: 18,
-            maxMaxBufferLength: 32,
-            backBufferLength: 30,
-            fLoader: createCachedDriveFragmentLoader(accessToken, Hls),
+            maxBufferLength: 2,
+            maxMaxBufferLength: 4,
+            backBufferLength: 0,
+            fLoader: createCachedDriveFragmentLoader(accessTokenRef.current, Hls, false),
             xhrSetup: (xhr, url) => {
               if (url.startsWith("https://www.googleapis.com/")) {
-                xhr.setRequestHeader("Authorization", `Bearer ${accessToken}`);
+                xhr.setRequestHeader("Authorization", `Bearer ${accessTokenRef.current}`);
               }
             },
           });
@@ -1163,6 +1205,22 @@ export default function VideoPlayerModal({
     [video.manifest, durationSec, findSegmentIndexAtTime]
   );
 
+  const seekToTime = useCallback(
+    (rawTargetSec: number) => {
+      const el = videoRef.current;
+      const liveDur =
+        el && Number.isFinite(el.duration) && el.duration > 0 ? el.duration : durationSec;
+      if (!el || liveDur <= 0) return;
+      const targetTime = Math.min(liveDur, Math.max(0, rawTargetSec));
+      const targetSegUrl = resolveExactSegmentUrl(targetTime);
+      abortLowPriorityPrefetches(targetSegUrl ?? undefined);
+      pendingSeekTargetRef.current = { sec: targetTime, at: performance.now() };
+      el.currentTime = targetTime;
+      setCurrentTimeSec(targetTime);
+    },
+    [durationSec, resolveExactSegmentUrl]
+  );
+
   // Speculative seek-target segment prefetch when hovering over the seek bar (180ms intent)
   useEffect(() => {
     if (seekPrefetchTimerRef.current) {
@@ -1200,8 +1258,9 @@ export default function VideoPlayerModal({
     timelineRef.current = timeline;
 
     let cancelled = false;
-    let loopTimer: ReturnType<typeof setTimeout> | null = null;
+    const activeTimers = new Set<ReturnType<typeof setTimeout>>();
     let diskSegKeys = new Set<string>();
+    let statsInterval: ReturnType<typeof setInterval> | null = null;
 
     const isSegCachedAnywhere = (url: string) =>
       hasSegmentCache(url) || diskSegKeys.has(url);
@@ -1217,22 +1276,27 @@ export default function VideoPlayerModal({
           ? prev
           : { cached: count, total: timeline.length }
       );
+      if (count >= timeline.length && statsInterval) {
+        clearInterval(statsInterval);
+        statsInterval = null;
+      }
     };
 
     const sleep = (ms: number) =>
       new Promise<void>((resolve) => {
-        loopTimer = setTimeout(() => {
-          loopTimer = null;
+        const id = setTimeout(() => {
+          activeTimers.delete(id);
           resolve();
         }, ms);
+        activeTimers.add(id);
       });
 
     // Gently sync cache stats without hammering React re-renders
-    const statsInterval = setInterval(updateStats, 2500);
+    statsInterval = setInterval(updateStats, 2500);
 
     const runGentlePrefetch = async () => {
       try {
-        const cachedKeys = await getAllCachedKeys();
+        const cachedKeys = await warmDiskKeyIndex();
         if (!cancelled) {
           diskSegKeys = cachedKeys.segments;
         }
@@ -1241,16 +1305,22 @@ export default function VideoPlayerModal({
       }
       updateStats();
 
-      await sleep(800);
+      await sleep(1200);
       const retryCounts = new Map<string, number>();
 
       while (!cancelled) {
+        if (isMainSegmentLoading()) {
+          await sleep(600);
+          continue;
+        }
         const curPos = videoRef.current?.currentTime ?? 0;
         const startIdx = findSegmentIndexAtTime(timeline, curPos);
-        const lookAheadEnd = Math.min(timeline.length, startIdx + 20);
+        // Start +2 segments ahead of playhead so we never duplicate hls.js's active download
+        const firstLookahead = Math.min(timeline.length, startIdx + 2);
+        const lookAheadEnd = Math.min(timeline.length, firstLookahead + 18);
 
         const pendingUrls: string[] = [];
-        for (let i = startIdx; i < lookAheadEnd; i += 1) {
+        for (let i = firstLookahead; i < lookAheadEnd; i += 1) {
           const url = timeline[i].url;
           if (!isSegCachedAnywhere(url)) {
             pendingUrls.push(url);
@@ -1260,6 +1330,10 @@ export default function VideoPlayerModal({
         if (pendingUrls.length > 0) {
           const worker = async () => {
             while (!cancelled) {
+              while (!cancelled && isMainSegmentLoading()) {
+                await sleep(500);
+              }
+              if (cancelled) return;
               let nextUrl: string | undefined;
               while (pendingUrls.length > 0) {
                 const candidate = pendingUrls.shift();
@@ -1271,18 +1345,17 @@ export default function VideoPlayerModal({
               if (!nextUrl) return;
 
               try {
-                const p = prefetchSegmentUrl(nextUrl, accessToken, "low");
+                const p = prefetchSegmentUrl(nextUrl, accessTokenRef.current, "low");
                 if (p) await p;
                 diskSegKeys.add(nextUrl);
               } catch {
                 const tries = (retryCounts.get(nextUrl) ?? 0) + 1;
                 if (tries <= 2 && !cancelled) {
                   retryCounts.set(nextUrl, tries);
-                  await sleep(400);
+                  await sleep(500);
                   pendingUrls.push(nextUrl);
                 }
               }
-              updateStats();
             }
           };
 
@@ -1301,13 +1374,14 @@ export default function VideoPlayerModal({
 
     return () => {
       cancelled = true;
-      clearInterval(statsInterval);
-      if (loopTimer) {
-        clearTimeout(loopTimer);
-        loopTimer = null;
+      if (statsInterval) {
+        clearInterval(statsInterval);
+        statsInterval = null;
       }
+      for (const id of activeTimers) clearTimeout(id);
+      activeTimers.clear();
     };
-  }, [loading, timelineState, accessToken, video.id]);
+  }, [loading, timelineState, video.id]);
 
   useEffect(() => {
     const el = videoRef.current as WebKitVideoElement | null;
@@ -1445,18 +1519,28 @@ export default function VideoPlayerModal({
     return true;
   }, []);
 
+  const lastControlsBumpAtRef = useRef(0);
   const bumpControlsVisibility = useCallback(() => {
-    const el = videoRef.current;
-    if (
-      el &&
-      Number.isFinite(el.currentTime) &&
-      !isDraggingSeekRef.current &&
-      !isDraggingZoomSeekRef.current &&
-      !isSeekInFlight(el)
-    ) {
-      setCurrentTimeSec(el.currentTime);
+    const now = performance.now();
+    const wasVisible = controlsVisibleRef.current;
+    // Throttle rapid mouse-move bumps when HUD is already visible (prevents 60-120fps setState storms!)
+    if (wasVisible && now - lastControlsBumpAtRef.current < 250) {
+      return;
     }
-    setControlsVisible(true);
+    lastControlsBumpAtRef.current = now;
+    if (!wasVisible) {
+      const el = videoRef.current;
+      if (
+        el &&
+        Number.isFinite(el.currentTime) &&
+        !isDraggingSeekRef.current &&
+        !isDraggingZoomSeekRef.current &&
+        !isSeekInFlight(el)
+      ) {
+        setCurrentTimeSec(el.currentTime);
+      }
+      setControlsVisible(true);
+    }
     if (hideControlsTimerRef.current) {
       clearTimeout(hideControlsTimerRef.current);
     }
@@ -1857,14 +1941,10 @@ export default function VideoPlayerModal({
       }
       const el = videoRef.current;
       if (zone === "left" && el) {
-        const nextT = Math.max(0, el.currentTime - 10);
-        el.currentTime = nextT;
-        setCurrentTimeSec(nextT);
+        seekToTime(el.currentTime - 10);
         triggerSeekRipple("left", -10);
       } else if (zone === "right" && el) {
-        const nextT = Math.min(el.duration || durationSec || Infinity, el.currentTime + 10);
-        el.currentTime = nextT;
-        setCurrentTimeSec(nextT);
+        seekToTime(el.currentTime + 10);
         triggerSeekRipple("right", 10);
       } else {
         lastTapRef.current = null;
@@ -1951,13 +2031,10 @@ export default function VideoPlayerModal({
       }
       if (!videoEl) return;
       if (event.key === "ArrowRight" || event.key.toLowerCase() === "l") {
-        videoEl.currentTime = Math.min(
-          videoEl.duration || Infinity,
-          videoEl.currentTime + 10
-        );
+        seekToTime(videoEl.currentTime + 10);
         bumpControlsVisibility();
       } else if (event.key === "ArrowLeft" || event.key.toLowerCase() === "j") {
-        videoEl.currentTime = Math.max(0, videoEl.currentTime - 10);
+        seekToTime(videoEl.currentTime - 10);
         bumpControlsVisibility();
       } else if (event.key === " " || event.key.toLowerCase() === "k") {
         event.preventDefault();
@@ -1989,7 +2066,7 @@ export default function VideoPlayerModal({
   }, [
     isMiniMode,
     isPseudoFullscreen,
-    onClose,
+    seekToTime,
     bumpControlsVisibility,
     handleToggleFullscreen,
     handleToggleMute,
@@ -2016,14 +2093,23 @@ export default function VideoPlayerModal({
       touchGestureRef.current?.mode === "horizontal";
 
     const now = Date.now();
-    const uiIntervalMs =
-      controlsVisibleRef.current || isMiniMode || menusOrZoomOpenRef.current ? 100 : 1000;
+    const hudActive = controlsVisibleRef.current || menusOrZoomOpenRef.current;
+    const uiIntervalMs = hudActive ? 150 : isMiniMode ? 900 : Infinity;
 
-    if (!isActivelyScrubbing && !isSeekInFlight(el) && now - lastUiTimeUpdateRef.current >= uiIntervalMs) {
+    if (
+      !isActivelyScrubbing &&
+      !isSeekInFlight(el) &&
+      now - lastUiTimeUpdateRef.current >= uiIntervalMs
+    ) {
       lastUiTimeUpdateRef.current = now;
-      setCurrentTimeSec(el.currentTime);
+      if (isMiniMode && !hudActive) {
+        const wholeSec = Math.floor(el.currentTime);
+        setCurrentTimeSec((prev) => (Math.floor(prev) === wholeSec ? prev : wholeSec));
+      } else {
+        setCurrentTimeSec(el.currentTime);
+      }
       const dur = syncDurationFromEl(el);
-      if (dur > 0 && el.buffered.length > 0) {
+      if (hudActive && dur > 0 && el.buffered.length > 0) {
         let bufEnd = el.buffered.end(el.buffered.length - 1);
         for (let i = 0; i < el.buffered.length; i += 1) {
           if (el.buffered.start(i) <= el.currentTime + 0.5 && el.buffered.end(i) >= el.currentTime - 0.5) {
@@ -2062,22 +2148,6 @@ export default function VideoPlayerModal({
     if (rect.width <= 0) return 0;
     return Math.min(0.999, Math.max(0, (clientX - rect.left) / rect.width));
   };
-
-  const seekToTime = useCallback(
-    (rawTargetSec: number) => {
-      const el = videoRef.current;
-      const liveDur =
-        el && Number.isFinite(el.duration) && el.duration > 0 ? el.duration : durationSec;
-      if (!el || liveDur <= 0) return;
-      const targetTime = Math.min(liveDur, Math.max(0, rawTargetSec));
-      const targetSegUrl = resolveExactSegmentUrl(targetTime);
-      abortLowPriorityPrefetches(targetSegUrl ?? undefined);
-      pendingSeekTargetRef.current = { sec: targetTime, at: performance.now() };
-      el.currentTime = targetTime;
-      setCurrentTimeSec(targetTime);
-    },
-    [durationSec, resolveExactSegmentUrl]
-  );
 
   const spriteTotalFrames = spriteGrid.cols * spriteGrid.rows;
   const seekHoverFrameIdx =
@@ -2125,10 +2195,7 @@ export default function VideoPlayerModal({
   const handleSeekOffset = (deltaSeconds: number) => {
     const el = videoRef.current;
     if (!el) return;
-    el.currentTime = Math.max(
-      0,
-      Math.min(el.duration || Infinity, el.currentTime + deltaSeconds)
-    );
+    seekToTime(el.currentTime + deltaSeconds);
   };
 
   const handleRateChange = (rate: number) => {
@@ -2682,9 +2749,7 @@ export default function VideoPlayerModal({
                       e.stopPropagation();
                       const el = videoRef.current;
                       if (!el) return;
-                      const nextT = Math.max(0, el.currentTime - 10);
-                      el.currentTime = nextT;
-                      setCurrentTimeSec(nextT);
+                      seekToTime(el.currentTime - 10);
                       triggerSeekRipple("left", -10);
                       bumpControlsVisibility();
                     }}
@@ -2719,9 +2784,7 @@ export default function VideoPlayerModal({
                       e.stopPropagation();
                       const el = videoRef.current;
                       if (!el) return;
-                      const nextT = Math.min(el.duration || durationSec || Infinity, el.currentTime + 10);
-                      el.currentTime = nextT;
-                      setCurrentTimeSec(nextT);
+                      seekToTime(el.currentTime + 10);
                       triggerSeekRipple("right", 10);
                       bumpControlsVisibility();
                     }}
@@ -3534,9 +3597,7 @@ export default function VideoPlayerModal({
                       max={Math.max(1, Math.floor(durationSec))}
                       value={Math.min(Math.floor(durationSec), Math.floor(currentTimeSec))}
                       onChange={(e) => {
-                        const t = Number(e.target.value);
-                        if (videoRef.current) videoRef.current.currentTime = t;
-                        setCurrentTimeSec(t);
+                        seekToTime(Number(e.target.value));
                       }}
                       className="h-1 flex-1 cursor-pointer accent-rose-500"
                       aria-label="動画シーク"

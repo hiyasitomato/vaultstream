@@ -188,6 +188,9 @@ export function revokeGoogleAccessToken(accessToken: string): void {
   }
 }
 
+const UTF8_ENCODER = new TextEncoder();
+const UTF8_DECODER = new TextDecoder("utf-8");
+
 async function fetchWithRetry(
   url: string,
   init: RequestInit,
@@ -195,6 +198,9 @@ async function fetchWithRetry(
 ): Promise<Response> {
   let lastErr: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    if (init.signal?.aborted) {
+      throw new DOMException("Aborted", "AbortError");
+    }
     try {
       const response = await fetch(url, init);
       if (response.status === 401) {
@@ -204,14 +210,25 @@ async function fetchWithRetry(
         (response.status === 429 || response.status >= 500) &&
         attempt < maxAttempts
       ) {
+        const retryAfterRaw = response.headers.get("Retry-After");
+        const retryAfterSec = retryAfterRaw ? Number(retryAfterRaw) : NaN;
         await response.body?.cancel().catch(() => undefined);
-        const waitMs = 300 * Math.pow(2, attempt - 1) + Math.floor(Math.random() * 150);
+        const waitMs =
+          Number.isFinite(retryAfterSec) && retryAfterSec > 0
+            ? Math.min(5000, Math.round(retryAfterSec * 1000))
+            : 300 * Math.pow(2, attempt - 1) + Math.floor(Math.random() * 150);
         await new Promise((r) => setTimeout(r, waitMs));
         continue;
       }
       return response;
     } catch (err) {
-      if (err instanceof Error && err.message === "AUTH_EXPIRED") throw err;
+      if (
+        (err instanceof Error && err.message === "AUTH_EXPIRED") ||
+        (err instanceof DOMException && err.name === "AbortError") ||
+        init.signal?.aborted
+      ) {
+        throw err;
+      }
       lastErr = err;
       if (attempt === maxAttempts) throw err;
       const waitMs = 300 * Math.pow(2, attempt - 1) + Math.floor(Math.random() * 150);
@@ -260,7 +277,7 @@ export async function driveFetchText(
   accessToken: string
 ): Promise<string> {
   const bytes = await driveFetchBytes(fileId, accessToken);
-  return new TextDecoder("utf-8").decode(bytes);
+  return UTF8_DECODER.decode(bytes);
 }
 
 // Priority + LIFO concurrency limiter for thumbnail & storyboard sprite fetches
@@ -294,11 +311,11 @@ function acquireThumbSlot(priority: ThumbFetchPriority = "normal"): Promise<void
       resolve();
     };
     if (priority === "high") {
-      // LIFO: most recently requested visible card / active video sprite goes first
-      thumbHighWaiters.unshift(grant);
+      // O(1) LIFO stack: most recently requested visible card / active video sprite goes first
+      thumbHighWaiters.push(grant);
     } else if (priority === "normal") {
-      // LIFO: newest swipe-ahead cards jump ahead of stale scrolled-past cards
-      thumbNormalWaiters.unshift(grant);
+      // O(1) LIFO stack: newest swipe-ahead cards jump ahead of stale scrolled-past cards
+      thumbNormalWaiters.push(grant);
     } else {
       thumbLowWaiters.push(grant);
     }
@@ -308,8 +325,8 @@ function acquireThumbSlot(priority: ThumbFetchPriority = "normal"): Promise<void
 function releaseThumbSlot(): void {
   activeThumbFetches = Math.max(0, activeThumbFetches - 1);
   const next =
-    thumbHighWaiters.shift() ??
-    thumbNormalWaiters.shift() ??
+    thumbHighWaiters.pop() ??
+    thumbNormalWaiters.pop() ??
     (activeThumbFetches < Math.max(4, MAX_CONCURRENT_THUMB_FETCHES - 4)
       ? thumbLowWaiters.shift()
       : undefined);
@@ -504,7 +521,13 @@ export async function batchWarmThumbnailsFromDisk(
       try {
         const plainBytes =
           c.encrypted && masterKey ? await decryptAesGcmBytes(bytes, masterKey) : bytes;
-        if (gen !== thumbCacheGeneration || thumbResolvedUrls.has(c.cacheKey)) return;
+        if (
+          gen !== thumbCacheGeneration ||
+          thumbResolvedUrls.has(c.cacheKey) ||
+          thumbCache.has(c.cacheKey)
+        ) {
+          return;
+        }
         const blobUrl = URL.createObjectURL(
           new Blob([plainBytes as Uint8Array<ArrayBuffer>], { type: "image/jpeg" })
         );
@@ -527,7 +550,13 @@ const mangaFetchHighWaiters: Array<() => void> = [];
 const mangaFetchLowWaiters: Array<() => void> = [];
 
 function acquireMangaSlot(priority: "high" | "low"): Promise<void> {
-  if (activeMangaFetches < MAX_CONCURRENT_MANGA_FETCHES) {
+  // Reserve 2 dedicated slots for active high-priority page turns so background preload never blocks flips
+  const canRunNow =
+    priority === "low"
+      ? activeMangaFetches < Math.max(2, MAX_CONCURRENT_MANGA_FETCHES - 2) &&
+        mangaFetchHighWaiters.length === 0
+      : activeMangaFetches < MAX_CONCURRENT_MANGA_FETCHES;
+  if (canRunNow) {
     activeMangaFetches += 1;
     return Promise.resolve();
   }
@@ -546,7 +575,11 @@ function acquireMangaSlot(priority: "high" | "low"): Promise<void> {
 
 function releaseMangaSlot(): void {
   activeMangaFetches = Math.max(0, activeMangaFetches - 1);
-  const next = mangaFetchHighWaiters.shift() ?? mangaFetchLowWaiters.shift();
+  const next =
+    mangaFetchHighWaiters.pop() ??
+    (activeMangaFetches < Math.max(2, MAX_CONCURRENT_MANGA_FETCHES - 2)
+      ? mangaFetchLowWaiters.shift()
+      : undefined);
   if (next) next();
 }
 
@@ -689,8 +722,8 @@ export function driveFetchCachedThumbnailUrl(
     }
     thumbResolvedUrls.set(key, blobUrl);
 
-    // Pre-decode image offscreen so swiping to it paints in 0ms with zero pop-in
-    if (typeof Image !== "undefined") {
+    // Pre-decode visible/swipe-ahead thumbs offscreen (skip for low-priority background warmers & sprites to save iPad RAM)
+    if (priority !== "low" && typeof Image !== "undefined") {
       const img = new Image();
       img.src = blobUrl;
       if (typeof img.decode === "function") {
@@ -1138,7 +1171,7 @@ async function listFolderChildren(
     const params = new URLSearchParams({
       q: query,
       fields: "nextPageToken, files(id, name, mimeType, size, createdTime, modifiedTime)",
-      pageSize: "200",
+      pageSize: "1000",
       orderBy: "createdTime desc",
     });
     if (pageToken) {
@@ -1166,13 +1199,10 @@ async function uploadOrUpdateBinaryFile(
   accessToken: string,
   existingFileId: string | null
 ): Promise<string> {
-  const payloadBuffer = payloadBytes.buffer.slice(
-    payloadBytes.byteOffset,
-    payloadBytes.byteOffset + payloadBytes.byteLength
-  ) as ArrayBuffer;
+  const payloadView = payloadBytes as Uint8Array<ArrayBuffer>;
 
   if (existingFileId) {
-    const response = await fetch(
+    const response = await fetchWithRetry(
       `${DRIVE_UPLOAD_BASE}/files/${encodeURIComponent(existingFileId)}?uploadType=media`,
       {
         method: "PATCH",
@@ -1180,10 +1210,9 @@ async function uploadOrUpdateBinaryFile(
           Authorization: `Bearer ${accessToken}`,
           "Content-Type": "application/octet-stream",
         },
-        body: payloadBuffer,
+        body: payloadView,
       }
     );
-    if (response.status === 401) throw new Error("AUTH_EXPIRED");
     if (!response.ok) {
       throw new Error(`同期保存に失敗しました (${response.status})`);
     }
@@ -1197,14 +1226,13 @@ async function uploadOrUpdateBinaryFile(
     mimeType: "application/octet-stream",
   });
 
-  const enc = new TextEncoder();
-  const preamble = enc.encode(
+  const preamble = UTF8_ENCODER.encode(
     `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadataPart}\r\n--${boundary}\r\nContent-Type: application/octet-stream\r\n\r\n`
   );
-  const epilogue = enc.encode(`\r\n--${boundary}--`);
-  const bodyBlob = new Blob([preamble, payloadBuffer, epilogue]);
+  const epilogue = UTF8_ENCODER.encode(`\r\n--${boundary}--`);
+  const bodyBlob = new Blob([preamble, payloadView, epilogue]);
 
-  const response = await fetch(`${DRIVE_UPLOAD_BASE}/files?uploadType=multipart&fields=id`, {
+  const response = await fetchWithRetry(`${DRIVE_UPLOAD_BASE}/files?uploadType=multipart&fields=id`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${accessToken}`,
@@ -1212,7 +1240,6 @@ async function uploadOrUpdateBinaryFile(
     },
     body: bodyBlob,
   });
-  if (response.status === 401) throw new Error("AUTH_EXPIRED");
   if (!response.ok) {
     throw new Error(`同期ファイルの作成に失敗しました (${response.status})`);
   }
@@ -1428,7 +1455,7 @@ async function writeLibraryIndex(
 }
 
 async function trashDriveEntry(id: string, accessToken: string): Promise<void> {
-  const response = await fetch(
+  const response = await fetchWithRetry(
     `${DRIVE_API_BASE}/files/${encodeURIComponent(id)}?supportsAllDrives=true`,
     {
       method: "PATCH",
@@ -1439,9 +1466,6 @@ async function trashDriveEntry(id: string, accessToken: string): Promise<void> {
       body: JSON.stringify({ trashed: true }),
     }
   );
-  if (response.status === 401) {
-    throw new Error("AUTH_EXPIRED");
-  }
   if (!response.ok && response.status !== 404) {
     const body = await response.text().catch(() => "");
     throw new Error(`削除に失敗しました (${response.status}): ${body.slice(0, 200)}`);
@@ -1457,32 +1481,50 @@ export async function trashVaultItemsInDrive(
   if (items.length === 0) return;
 
   const trashedTargets = new Set<string>();
+  const targetQueue: string[] = [];
   const deletedIds = new Set<string>();
   const deletedFolderIds = new Set<string>();
+
+  const enqueueTarget = (id?: string) => {
+    if (!id || trashedTargets.has(id)) return;
+    trashedTargets.add(id);
+    targetQueue.push(id);
+  };
 
   for (const item of items) {
     deletedIds.add(item.id);
     if (item.folderId && item.folderId !== rootFolderId) {
       deletedFolderIds.add(item.folderId);
-      if (!trashedTargets.has(item.folderId)) {
-        trashedTargets.add(item.folderId);
-        await trashDriveEntry(item.folderId, accessToken);
-      }
+      enqueueTarget(item.folderId);
     } else {
-      if (item.directFileId && !trashedTargets.has(item.directFileId)) {
-        trashedTargets.add(item.directFileId);
-        await trashDriveEntry(item.directFileId, accessToken);
-      }
-      if (item.thumbnailFileId && !trashedTargets.has(item.thumbnailFileId)) {
-        trashedTargets.add(item.thumbnailFileId);
-        await trashDriveEntry(item.thumbnailFileId, accessToken);
-      }
+      enqueueTarget(item.directFileId);
+      enqueueTarget(item.thumbnailFileId);
     }
   }
 
+  let cursor = 0;
+  const workerCount = Math.min(6, targetQueue.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (cursor < targetQueue.length) {
+        const id = targetQueue[cursor++];
+        await trashDriveEntry(id, accessToken);
+      }
+    })
+  );
+
   try {
-    const rootFiles = await listFolderChildren(rootFolderId, accessToken);
-    const indexEntry = rootFiles.find((f) => f.name === LIBRARY_INDEX_FILE_NAME) ?? null;
+    const idxQuery = `'${rootFolderId.replace(/'/g, "\\'")}' in parents and name = '${LIBRARY_INDEX_FILE_NAME}' and trashed = false`;
+    const idxParams = new URLSearchParams({
+      q: idxQuery,
+      fields: "files(id)",
+      pageSize: "1",
+    });
+    const idxData = await driveFetchJson<{ files?: Array<{ id: string }> }>(
+      `${DRIVE_API_BASE}/files?${idxParams.toString()}`,
+      accessToken
+    );
+    const indexEntry = idxData.files?.[0] ?? null;
     if (indexEntry) {
       const existingItems = await readLibraryIndex(indexEntry.id, accessToken, masterKey);
       if (existingItems) {
@@ -1718,21 +1760,25 @@ export function buildDriveMediaUrl(fileId: string): string {
   return `${DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}?alt=media`;
 }
 
+const sortedSegmentNamesCache = new WeakMap<Record<string, string>, string[]>();
+
+function getSortedSegmentNames(segMap: Record<string, string>): string[] {
+  let cached = sortedSegmentNamesCache.get(segMap);
+  if (!cached) {
+    cached = Object.keys(segMap).sort();
+    sortedSegmentNamesCache.set(segMap, cached);
+  }
+  return cached;
+}
+
 export function getSegmentUrlForTime(
   manifest: VaultManifest | undefined,
   durationSec: number,
   targetTimeSec = 0
 ): string | null {
-  if (!manifest) return null;
-  // Prefer original HD segment so hover/next-video prefetch warms the exact rendition we start in
-  const segMap =
-    manifest.segments && Object.keys(manifest.segments).length > 0
-      ? manifest.segments
-      : manifest.variants && manifest.variants.length > 0
-        ? manifest.variants[0].segments
-        : undefined;
+  const segMap = manifest?.segments;
   if (!segMap) return null;
-  const names = Object.keys(segMap).sort();
+  const names = getSortedSegmentNames(segMap);
   if (names.length === 0) return null;
 
   let index = 0;
@@ -1752,78 +1798,46 @@ export function clearPlaylistCache(): void {
   playlistTextCache.clear();
 }
 
-export function getOpeningSegmentUrls(
-  manifest: VaultManifest | undefined,
-  count = 1
-): string[] {
-  if (!manifest || count <= 0) return [];
-  const segMap =
-    manifest.segments && Object.keys(manifest.segments).length > 0
-      ? manifest.segments
-      : manifest.variants && manifest.variants.length > 0
-        ? manifest.variants[0].segments
-        : undefined;
-  if (!segMap) return [];
-  const names = Object.keys(segMap).sort();
-  return names
-    .slice(0, count)
-    .map((n) => segMap[n])
-    .filter(Boolean)
-    .map((fid) => buildDriveMediaUrl(fid));
-}
-
 export function getCacheSegmentUrls(
   manifest: VaultManifest | undefined,
   durationSec: number,
   startTimeSec = 0,
-  lowCount = 2,
+  lowCount = 0,
   highCount = 1
 ): string[] {
-  if (!manifest) return [];
+  const segMap = manifest?.segments;
+  const count = highCount > 0 ? highCount : lowCount;
+  if (!segMap || count <= 0) return [];
+  const names = getSortedSegmentNames(segMap);
+  if (names.length === 0) return [];
+
+  let startIndex = 0;
+  if (startTimeSec > 3 && durationSec > 0) {
+    const ratio = Math.min(0.99, Math.max(0, startTimeSec / durationSec));
+    startIndex = Math.max(
+      0,
+      Math.min(names.length - 1, Math.floor(ratio * names.length))
+    );
+  }
+
   const urls: string[] = [];
   const seen = new Set<string>();
-
-  const collectFromMap = (
-    segMap: Record<string, string> | undefined,
-    count: number
-  ) => {
-    if (!segMap || count <= 0) return;
-    const names = Object.keys(segMap).sort();
-    if (names.length === 0) return;
-
-    let startIndex = 0;
-    if (startTimeSec > 3 && durationSec > 0) {
-      const ratio = Math.min(0.99, Math.max(0, startTimeSec / durationSec));
-      startIndex = Math.max(
-        0,
-        Math.min(names.length - 1, Math.floor(ratio * names.length))
-      );
-    }
-
-    // Always prioritize the startIndex forward, plus opening segment 0 if resuming mid-video
-    const pickedIndices: number[] = [];
-    for (let i = startIndex; i < Math.min(names.length, startIndex + count); i += 1) {
-      pickedIndices.push(i);
-    }
-    if (startIndex > 0) {
-      pickedIndices.push(0);
-    }
-
-    for (const idx of pickedIndices) {
-      const fid = segMap[names[idx]];
-      if (!fid) continue;
-      const url = buildDriveMediaUrl(fid);
-      if (!seen.has(url)) {
-        seen.add(url);
-        urls.push(url);
-      }
+  const pushIndex = (idx: number) => {
+    const fid = segMap[names[idx]];
+    if (!fid) return;
+    const url = buildDriveMediaUrl(fid);
+    if (!seen.has(url)) {
+      seen.add(url);
+      urls.push(url);
     }
   };
 
-  // Collect original single-rendition segments only (quality switching retired to prevent dual-stream PTS drift)
-  const count = highCount > 0 ? highCount : lowCount;
-  collectFromMap(manifest.segments, count);
-
+  for (let i = startIndex; i < Math.min(names.length, startIndex + count); i += 1) {
+    pushIndex(i);
+  }
+  if (startIndex > 0) {
+    pushIndex(0);
+  }
   return urls;
 }
 
@@ -1831,9 +1845,9 @@ export function prefetchHlsPlaylist(
   manifest: VaultManifest,
   accessToken: string,
   masterKey: CryptoKey | null = null
-): void {
-  if (!manifest.playlistFileId) return;
-  fetchDecryptedPlaylistText(
+): Promise<unknown> {
+  if (!manifest.playlistFileId) return Promise.resolve();
+  return fetchDecryptedPlaylistText(
     manifest.playlistFileId,
     Boolean(manifest.encrypted),
     accessToken,
@@ -1841,13 +1855,13 @@ export function prefetchHlsPlaylist(
   ).catch(() => undefined);
 }
 
-export function prewarmVideoForInstantPlay(
+export async function prewarmVideoForInstantPlay(
   video: VaultVideoItem,
   accessToken: string,
   masterKey: CryptoKey | null,
   resumeTimeSec = 0,
   priority: "high" | "low" = "high"
-): void {
+): Promise<void> {
   if (!accessToken) return;
   if (video.kind === "manga") {
     const pages = video.manifest?.pages ?? [];
@@ -1856,43 +1870,47 @@ export function prewarmVideoForInstantPlay(
       resumeTimeSec >= 1
         ? Math.min(pages.length - 1, Math.max(0, Math.floor(resumeTimeSec) - 1))
         : 0;
+    const tasks: Promise<unknown>[] = [];
     for (let i = startPageIdx; i < Math.min(pages.length, startPageIdx + 3); i += 1) {
       const p = pages[i];
       if (!p?.fileId) continue;
-      driveFetchMangaPageUrl(
-        p.fileId,
-        accessToken,
-        Boolean(video.encrypted),
-        masterKey,
-        p.mimeType || "image/jpeg",
-        priority
-      ).catch(() => undefined);
+      tasks.push(
+        driveFetchMangaPageUrl(
+          p.fileId,
+          accessToken,
+          Boolean(video.encrypted),
+          masterKey,
+          p.mimeType || "image/jpeg",
+          priority
+        ).catch(() => undefined)
+      );
     }
+    await Promise.all(tasks);
     return;
   }
 
   if (video.kind === "hls" && video.manifest) {
-    prefetchHlsPlaylist(video.manifest, accessToken, masterKey);
-    // Prioritize original HD segment so playback starts crisp immediately without dropping to 360p!
-    const hdUrl = getCacheSegmentUrls(video.manifest, video.duration, resumeTimeSec, 0, 1)[0];
-    if (hdUrl) {
-      prefetchSegmentUrl(hdUrl, accessToken, priority, true);
-    } else {
-      const fallbackUrl = getCacheSegmentUrls(video.manifest, video.duration, resumeTimeSec, 1, 0)[0];
-      if (fallbackUrl) {
-        prefetchSegmentUrl(fallbackUrl, accessToken, priority, true);
-      }
+    const tasks: Promise<unknown>[] = [
+      prefetchHlsPlaylist(video.manifest, accessToken, masterKey),
+    ];
+    const targetUrl = getSegmentUrlForTime(video.manifest, video.duration, resumeTimeSec);
+    if (targetUrl) {
+      const segPromise = prefetchSegmentUrl(targetUrl, accessToken, priority, true);
+      if (segPromise) tasks.push(segPromise.catch(() => undefined));
     }
     if (video.spriteFileId && priority === "high") {
-      driveFetchCachedThumbnailUrl(
-        video.spriteFileId,
-        accessToken,
-        Boolean(video.encrypted),
-        masterKey,
-        undefined,
-        "low"
-      ).catch(() => undefined);
+      tasks.push(
+        driveFetchCachedThumbnailUrl(
+          video.spriteFileId,
+          accessToken,
+          Boolean(video.encrypted),
+          masterKey,
+          undefined,
+          "low"
+        ).catch(() => undefined)
+      );
     }
+    await Promise.all(tasks);
   }
 }
 

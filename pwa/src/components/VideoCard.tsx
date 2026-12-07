@@ -24,6 +24,11 @@ const CARD_DATE_FORMATTER = new Intl.DateTimeFormat("ja-JP", {
   day: "numeric",
 });
 
+const CARD_AMBIENT_GRADIENT_STYLE = {
+  background:
+    "radial-gradient(ellipse 75% 60% at 15% 12%, rgba(255,255,255,0.16), transparent 60%), radial-gradient(ellipse 65% 55% at 88% 88%, rgba(255,255,255,0.09), transparent 60%), linear-gradient(135deg, rgba(255,255,255,0.07) 0%, rgba(8,8,14,0.48) 55%, rgba(255,255,255,0.05) 100%)",
+} as const;
+
 interface VideoCardProps {
   video: VaultVideoItem;
   accessToken: string;
@@ -77,23 +82,15 @@ function VideoCard({
 }: VideoCardProps) {
   const cardRef = useRef<HTMLDivElement | null>(null);
   const hoverPrefetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [inView, setInView] = useState(() =>
-    Boolean(
-      getSyncCachedThumbnailUrl(
-        video.thumbnailFileId,
-        Boolean(video.encrypted),
-        video.thumbnailModifiedTime
-      )
-    )
+  const isVisibleNowRef = useRef(false);
+  const thumbRectRef = useRef<{ left: number; width: number } | null>(null);
+  const initialThumbUrl = getSyncCachedThumbnailUrl(
+    video.thumbnailFileId,
+    Boolean(video.encrypted),
+    video.thumbnailModifiedTime
   );
-  const [isVisibleNow, setIsVisibleNow] = useState(false);
-  const [thumbUrl, setThumbUrl] = useState<string | null>(() =>
-    getSyncCachedThumbnailUrl(
-      video.thumbnailFileId,
-      Boolean(video.encrypted),
-      video.thumbnailModifiedTime
-    )
-  );
+  const [inView, setInView] = useState(() => Boolean(initialThumbUrl));
+  const [thumbUrl, setThumbUrl] = useState<string | null>(() => initialThumbUrl);
   const [spriteUrl, setSpriteUrl] = useState<string | null>(() =>
     getSyncCachedThumbnailUrl(video.spriteFileId, Boolean(video.encrypted))
   );
@@ -127,6 +124,7 @@ function VideoCard({
     img.src = spriteUrl;
     return () => {
       active = false;
+      img.onload = null;
     };
   }, [spriteUrl]);
 
@@ -140,6 +138,8 @@ function VideoCard({
   }, []);
 
   useEffect(() => {
+    // Skip IntersectionObserver registration completely when thumbnail is already cached or missing!
+    if (thumbUrl || !video.thumbnailFileId) return;
     const el = cardRef.current;
     if (!el) return;
     // Shared singleton IntersectionObservers across all cards (zero per-card observer overhead!)
@@ -151,7 +151,7 @@ function VideoCard({
     const unsubVisible = observeElementOnce(
       el,
       () => {
-        setIsVisibleNow(true);
+        isVisibleNowRef.current = true;
         setInView(true);
       },
       "100px"
@@ -160,7 +160,7 @@ function VideoCard({
       unsubPreload();
       unsubVisible();
     };
-  }, []);
+  }, [thumbUrl, video.thumbnailFileId]);
 
   useEffect(() => {
     let active = true;
@@ -186,7 +186,7 @@ function VideoCard({
       Boolean(video.encrypted),
       masterKey,
       video.thumbnailModifiedTime,
-      isVisibleNow ? "high" : "normal"
+      isVisibleNowRef.current ? "high" : "normal"
     )
       .then((url) => {
         if (active) setThumbUrl(url);
@@ -200,7 +200,6 @@ function VideoCard({
     };
   }, [
     inView,
-    isVisibleNow,
     video.thumbnailFileId,
     video.thumbnailModifiedTime,
     video.encrypted,
@@ -216,8 +215,9 @@ function VideoCard({
 
   const isManga = video.kind === "manga";
   const needsAmbientBlur =
-    isManga ||
-    (Boolean(video.width && video.height) &&
+    (isManga && !portraitCover) ||
+    (!isManga &&
+      Boolean(video.width && video.height) &&
       Math.abs((video.width ?? 16) / Math.max(1, video.height ?? 9) - 16 / 9) > 0.22);
   const pageCount = video.pageCount ?? video.manifest?.pageCount ?? video.manifest?.pages?.length ?? 0;
 
@@ -281,8 +281,13 @@ function VideoCard({
     // Only scrub storyboard sprite on real desktop mouse hover — never on touch swipes!
     if (e.pointerType !== "mouse" || selectionMode || !video.spriteFileId) return;
     ensureSpriteLoaded();
-    const rect = e.currentTarget.getBoundingClientRect();
-    if (rect.width <= 0) return;
+    let rect = thumbRectRef.current;
+    if (!rect) {
+      const domRect = e.currentTarget.getBoundingClientRect();
+      if (domRect.width <= 0) return;
+      rect = { left: domRect.left, width: domRect.width };
+      thumbRectRef.current = rect;
+    }
     const rawRatio = Math.min(0.999, Math.max(0, (e.clientX - rect.left) / rect.width));
     // Quantize to discrete sprite frame so pointermove only re-renders when frame changes!
     const nextIdx = Math.min(spriteTotalFrames - 1, Math.max(0, Math.round(rawRatio * spriteTotalFrames)));
@@ -318,6 +323,9 @@ function VideoCard({
         if (video.kind === "manga") {
           const pages = video.manifest?.pages ?? [];
           if (pages.length > 0) {
+            if (hoverPrefetchTimerRef.current) {
+              clearTimeout(hoverPrefetchTimerRef.current);
+            }
             hoverPrefetchTimerRef.current = setTimeout(() => {
               for (const p of pages.slice(0, 3)) {
                 driveFetchMangaPageUrl(
@@ -364,15 +372,18 @@ function VideoCard({
       }}
       onPointerLeave={(e) => {
         if (e.pointerType !== "mouse") return;
+        thumbRectRef.current = null;
         setScrubRatio(null);
         if (hoverPrefetchTimerRef.current) {
           clearTimeout(hoverPrefetchTimerRef.current);
           hoverPrefetchTimerRef.current = null;
         }
       }}
-      className={`cv-card group flex flex-col overflow-hidden rounded-xl transition ${
-        compact ? "w-64 shrink-0 sm:w-72" : "w-full"
-      } ${selectionMode && isSelected ? "ring-2 ring-rose-500 ring-offset-2 ring-offset-[#0b0b0e]" : ""}`}
+      className={`${
+        compact ? "w-64 shrink-0 sm:w-72" : `${isManga && portraitCover ? "cv-card-portrait" : "cv-card"} w-full`
+      } group flex flex-col overflow-hidden rounded-xl transition ${
+        selectionMode && isSelected ? "ring-2 ring-rose-500 ring-offset-2 ring-offset-[#0b0b0e]" : ""
+      }`}
     >
       {/* Thumbnail: Apple Liquid Glass ambient margins + uncropped object-contain for all manga & video ratios */}
       <div
@@ -386,6 +397,7 @@ function VideoCard({
           onPointerDown={(e) => {
             if (e.pointerType !== "mouse") {
               setScrubRatio(null);
+              return;
             }
             if (!selectionMode) {
               prewarmVideoForInstantPlay(video, accessToken, masterKey, getResumeSec(), "high");
@@ -394,15 +406,29 @@ function VideoCard({
               ensureSpriteLoaded("high");
             }
           }}
+          onPointerEnter={(e) => {
+            if (e.pointerType === "mouse") {
+              const domRect = e.currentTarget.getBoundingClientRect();
+              if (domRect.width > 0) {
+                thumbRectRef.current = { left: domRect.left, width: domRect.width };
+              }
+            }
+          }}
           onPointerMove={handleThumbPointerMove}
-          onPointerLeave={() => setScrubRatio(null)}
-          onPointerCancel={() => setScrubRatio(null)}
+          onPointerLeave={() => {
+            thumbRectRef.current = null;
+            setScrubRatio(null);
+          }}
+          onPointerCancel={() => {
+            thumbRectRef.current = null;
+            setScrubRatio(null);
+          }}
           className="absolute inset-0 block h-full w-full select-none text-left focus:outline-none"
           aria-label={selectionMode ? `${video.title} を選択` : `${video.title} を開く`}
         >
           {thumbUrl ? (
             <div className="absolute inset-0 overflow-hidden bg-gradient-to-br from-zinc-900 to-[#060609]">
-              {/* Only render GPU blur ambient backdrop on manga / non-16:9 items that actually have margins! */}
+              {/* Only render GPU blur ambient backdrop on non-portrait manga / non-16:9 items that actually have margins! */}
               {needsAmbientBlur && (
                 <>
                   {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -412,14 +438,11 @@ function VideoCard({
                     aria-hidden="true"
                     decoding="async"
                     draggable={false}
-                    className="pointer-events-none absolute inset-0 h-full w-full scale-125 select-none object-cover opacity-80 blur-xl saturate-[1.8] brightness-[0.34]"
+                    className="pointer-events-none absolute inset-0 h-full w-full scale-110 select-none object-cover opacity-75 blur-md saturate-150 brightness-[0.34]"
                   />
                   <div
                     className="pointer-events-none absolute inset-0"
-                    style={{
-                      background:
-                        "radial-gradient(ellipse 75% 60% at 15% 12%, rgba(255,255,255,0.16), transparent 60%), radial-gradient(ellipse 65% 55% at 88% 88%, rgba(255,255,255,0.09), transparent 60%), linear-gradient(135deg, rgba(255,255,255,0.07) 0%, rgba(8,8,14,0.48) 55%, rgba(255,255,255,0.05) 100%)",
-                    }}
+                    style={CARD_AMBIENT_GRADIENT_STYLE}
                   />
                 </>
               )}
@@ -470,7 +493,7 @@ function VideoCard({
             </div>
           ) : !showingScrubSprite ? (
             <div className="absolute inset-0 flex items-center justify-center bg-black/0 transition-colors duration-200 group-hover:bg-black/35">
-              <div className="flex h-12 w-12 scale-90 items-center justify-center rounded-full bg-black/80 text-white opacity-0 shadow-xl ring-1 ring-white/20 backdrop-blur-sm transition-all duration-200 group-hover:scale-100 group-hover:opacity-100">
+              <div className="flex h-12 w-12 scale-90 items-center justify-center rounded-full bg-black/80 text-white opacity-0 shadow-xl ring-1 ring-white/20 transition-[transform,opacity] duration-200 group-hover:scale-100 group-hover:opacity-100">
                 <Play className="ml-0.5 h-5 w-5 fill-current" />
               </div>
             </div>
@@ -496,7 +519,7 @@ function VideoCard({
         {!selectionMode && (
           <div className="pointer-events-none absolute left-2 top-2 flex items-center gap-1">
             {isManga && (
-              <span className="inline-flex items-center gap-1 rounded bg-black/80 px-1.5 py-0.5 text-[10px] font-semibold tracking-wider text-zinc-100 backdrop-blur-sm">
+              <span className="inline-flex items-center gap-1 rounded bg-black/80 px-1.5 py-0.5 text-[10px] font-semibold tracking-wider text-zinc-100">
                 <BookOpen className="h-2.5 w-2.5" />
                 漫画
               </span>
@@ -507,7 +530,7 @@ function VideoCard({
               </span>
             )}
             {seriesBadge && !compact && (
-              <span className="max-w-[130px] truncate rounded bg-black/80 px-1.5 py-0.5 text-[10px] font-medium text-zinc-200 backdrop-blur-sm">
+              <span className="max-w-[130px] truncate rounded bg-black/80 px-1.5 py-0.5 text-[10px] font-medium text-zinc-200">
                 {seriesBadge}
               </span>
             )}
@@ -579,7 +602,8 @@ function VideoCard({
         {!isManga && !showingScrubSprite && !selectionMode && video.duration > 0 && (
           <button
             type="button"
-            onPointerDown={() => {
+            onPointerDown={(e) => {
+              if (e.pointerType !== "mouse") return;
               prewarmVideoForInstantPlay(
                 video,
                 accessToken,
@@ -640,7 +664,8 @@ function VideoCard({
       <div className="flex flex-1 flex-col gap-1.5 px-0.5 pt-2.5">
         <button
           type="button"
-          onPointerDown={() => {
+          onPointerDown={(e) => {
+            if (e.pointerType !== "mouse") return;
             if (!selectionMode) {
               prewarmVideoForInstantPlay(video, accessToken, masterKey, getResumeSec(), "high");
             }

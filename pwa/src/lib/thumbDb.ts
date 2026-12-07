@@ -7,9 +7,21 @@ const SEGMENT_STORE = "segments";
 const SEGMENT_META_STORE = "segment_meta";
 
 const CACHE_LIMIT_STORAGE_KEY = "vaultstream_disk_cache_limit_mb";
+const META_BACKFILL_FLAG_KEY = "vaultstream_idb_meta_v3_done";
 export const DISK_CACHE_PRESETS_MB = [3072, 6144, 12288, 24576, 49152, 65536] as const;
 const DEFAULT_DISK_CACHE_LIMIT_MB = 12288; // Default 12 GB persistent iPad/browser cache
 const MAX_DISK_SEGMENT_COUNT = 120000;
+
+const UTF8_ENCODER = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
+const UTF8_DECODER = typeof TextDecoder !== "undefined" ? new TextDecoder("utf-8") : null;
+
+function openReadWriteTx(db: IDBDatabase, stores: string | string[]): IDBTransaction {
+  try {
+    return db.transaction(stores, "readwrite", { durability: "relaxed" } as IDBTransactionOptions);
+  } catch {
+    return db.transaction(stores, "readwrite");
+  }
+}
 
 interface CachedThumbRecord {
   key: string;
@@ -61,12 +73,32 @@ interface DiskKeyIndex {
 }
 let knownDiskKeys: DiskKeyIndex | null = null;
 let keyIndexPromise: Promise<DiskKeyIndex> | null = null;
+let pendingKeyAdds: DiskKeyIndex | null = null;
+let trackedSegmentBytes: number | null = null;
+let trackedSegmentCount: number | null = null;
+
+function recordDiskKeyAdd(store: keyof DiskKeyIndex, key: string): void {
+  if (knownDiskKeys) {
+    knownDiskKeys[store].add(key);
+  } else if (keyIndexPromise) {
+    if (!pendingKeyAdds) {
+      pendingKeyAdds = { thumbs: new Set(), playlists: new Set(), segments: new Set() };
+    }
+    pendingKeyAdds[store].add(key);
+  }
+}
 
 export function warmDiskKeyIndex(): Promise<DiskKeyIndex> {
   if (knownDiskKeys) return Promise.resolve(knownDiskKeys);
   if (keyIndexPromise) return keyIndexPromise;
-  keyIndexPromise = getAllCachedKeys()
+  keyIndexPromise = scanAllCachedKeysFromDb()
     .then((keys) => {
+      if (pendingKeyAdds) {
+        for (const k of pendingKeyAdds.thumbs) keys.thumbs.add(k);
+        for (const k of pendingKeyAdds.playlists) keys.playlists.add(k);
+        for (const k of pendingKeyAdds.segments) keys.segments.add(k);
+        pendingKeyAdds = null;
+      }
       knownDiskKeys = keys;
       return keys;
     })
@@ -255,32 +287,54 @@ async function getBrowserStorageQuota(): Promise<number | null> {
 // One-time migration for caches created before DB v3 (populates lightweight meta stores without keeping blobs in RAM)
 async function ensureMetaBackfilled(db: IDBDatabase): Promise<void> {
   if (v2MetaBackfilled) return;
+  if (typeof window !== "undefined") {
+    try {
+      if (window.localStorage.getItem(META_BACKFILL_FLAG_KEY) === "1") {
+        v2MetaBackfilled = true;
+        return;
+      }
+    } catch {
+      // Ignore storage read error
+    }
+  }
   if (backfillPromise) return backfillPromise;
 
   const task = (async () => {
-    const countStore = (name: string): Promise<number> =>
-      new Promise((resolve) => {
-        try {
-          const tx = db.transaction(name, "readonly");
-          const req = tx.objectStore(name).count();
-          req.onsuccess = () => resolve(req.result || 0);
-          req.onerror = () => resolve(0);
-        } catch {
-          resolve(0);
-        }
-      });
-
-    const [segCount, segMetaCount, thumbCount, thumbMetaCount] = await Promise.all([
-      countStore(SEGMENT_STORE),
-      countStore(SEGMENT_META_STORE),
-      countStore(THUMB_STORE),
-      countStore(THUMB_META_STORE),
-    ]);
+    const counts = await new Promise<{
+      seg: number;
+      segMeta: number;
+      thumb: number;
+      thumbMeta: number;
+    }>((resolve) => {
+      try {
+        const tx = db.transaction(
+          [SEGMENT_STORE, SEGMENT_META_STORE, THUMB_STORE, THUMB_META_STORE],
+          "readonly"
+        );
+        let seg = 0;
+        let segMeta = 0;
+        let thumb = 0;
+        let thumbMeta = 0;
+        const r1 = tx.objectStore(SEGMENT_STORE).count();
+        const r2 = tx.objectStore(SEGMENT_META_STORE).count();
+        const r3 = tx.objectStore(THUMB_STORE).count();
+        const r4 = tx.objectStore(THUMB_META_STORE).count();
+        r1.onsuccess = () => { seg = r1.result || 0; };
+        r2.onsuccess = () => { segMeta = r2.result || 0; };
+        r3.onsuccess = () => { thumb = r3.result || 0; };
+        r4.onsuccess = () => { thumbMeta = r4.result || 0; };
+        tx.oncomplete = () => resolve({ seg, segMeta, thumb, thumbMeta });
+        tx.onabort = () => resolve({ seg: 0, segMeta: 0, thumb: 0, thumbMeta: 0 });
+        tx.onerror = () => resolve({ seg: 0, segMeta: 0, thumb: 0, thumbMeta: 0 });
+      } catch {
+        resolve({ seg: 0, segMeta: 0, thumb: 0, thumbMeta: 0 });
+      }
+    });
 
     const backfill = (dataStore: string, metaStore: string): Promise<void> =>
       new Promise((resolve) => {
         try {
-          const tx = db.transaction([dataStore, metaStore], "readwrite");
+          const tx = openReadWriteTx(db, [dataStore, metaStore]);
           const src = tx.objectStore(dataStore);
           const dst = tx.objectStore(metaStore);
           const req = src.openCursor();
@@ -309,13 +363,20 @@ async function ensureMetaBackfilled(db: IDBDatabase): Promise<void> {
         }
       });
 
-    if (segCount > 0 && segMetaCount < segCount) {
+    if (counts.seg > 0 && counts.segMeta < counts.seg) {
       await backfill(SEGMENT_STORE, SEGMENT_META_STORE);
     }
-    if (thumbCount > 0 && thumbMetaCount < thumbCount) {
+    if (counts.thumb > 0 && counts.thumbMeta < counts.thumb) {
       await backfill(THUMB_STORE, THUMB_META_STORE);
     }
     v2MetaBackfilled = true;
+    if (typeof window !== "undefined") {
+      try {
+        window.localStorage.setItem(META_BACKFILL_FLAG_KEY, "1");
+      } catch {
+        // Ignore
+      }
+    }
   })().finally(() => {
     if (backfillPromise === task) {
       backfillPromise = null;
@@ -401,7 +462,7 @@ export async function putCachedThumbBytes(
   const now = Date.now();
 
   return withLiveDb<void>(undefined, (db) => {
-    const tx = db.transaction([THUMB_STORE, THUMB_META_STORE], "readwrite");
+    const tx = openReadWriteTx(db, [THUMB_STORE, THUMB_META_STORE]);
     return new Promise((resolve) => {
       const record: CachedThumbRecord = {
         key: fileId,
@@ -416,7 +477,7 @@ export async function putCachedThumbBytes(
         savedAt: now,
       } satisfies CachedMetaRecord);
       tx.oncomplete = () => {
-        knownDiskKeys?.thumbs.add(fileId);
+        recordDiskKeyAdd("thumbs", fileId);
         resolve();
       };
       tx.onabort = () => resolve();
@@ -458,7 +519,7 @@ export async function putCachedPlaylistBytes(
         ) as ArrayBuffer);
 
   return withLiveDb<void>(undefined, (db) => {
-    const tx = db.transaction(PLAYLIST_STORE, "readwrite");
+    const tx = openReadWriteTx(db, PLAYLIST_STORE);
     return new Promise((resolve) => {
       const record: CachedPlaylistRecord = {
         key: fileId,
@@ -467,7 +528,7 @@ export async function putCachedPlaylistBytes(
       };
       tx.objectStore(PLAYLIST_STORE).put(record);
       tx.oncomplete = () => {
-        knownDiskKeys?.playlists.add(fileId);
+        recordDiskKeyAdd("playlists", fileId);
         resolve();
       };
       tx.onabort = () => resolve();
@@ -511,55 +572,79 @@ export async function getCachedSegmentBytes(url: string): Promise<ArrayBuffer | 
   });
 }
 
-// Ultra-low-RAM LRU eviction: scans ONLY tiny metadata records (never loads multi-GB blobs into RAM!)
+// Ultra-low-RAM LRU eviction: skips readwrite lock completely when under limit, and uses 1-shot getAll() on meta store!
 async function trimSegmentDiskCache(
   db: IDBDatabase,
   maxBytesOverride?: number
 ): Promise<void> {
+  const maxBytes = maxBytesOverride ?? getDiskCacheLimitBytes();
+  if (
+    maxBytesOverride === undefined &&
+    trackedSegmentBytes !== null &&
+    trackedSegmentCount !== null &&
+    trackedSegmentBytes <= maxBytes &&
+    trackedSegmentCount <= MAX_DISK_SEGMENT_COUNT
+  ) {
+    return;
+  }
   if (activeTrimPromise) {
     return activeTrimPromise;
   }
 
   const task = (async () => {
     await ensureMetaBackfilled(db);
-    const maxBytes = maxBytesOverride ?? getDiskCacheLimitBytes();
+
+    const allEntries = await new Promise<CachedMetaRecord[]>((resolve) => {
+      try {
+        const tx = db.transaction(SEGMENT_META_STORE, "readonly");
+        const req = tx.objectStore(SEGMENT_META_STORE).getAll();
+        req.onsuccess = () => resolve((req.result as CachedMetaRecord[]) || []);
+        req.onerror = () => resolve([]);
+        tx.onabort = () => resolve([]);
+      } catch {
+        resolve([]);
+      }
+    });
+
+    let totalBytes = 0;
+    for (const e of allEntries) totalBytes += e.size || 0;
+    let remainingCount = allEntries.length;
+    trackedSegmentBytes = totalBytes;
+    trackedSegmentCount = remainingCount;
+
+    if (totalBytes <= maxBytes && remainingCount <= MAX_DISK_SEGMENT_COUNT) {
+      return;
+    }
+
+    allEntries.sort((a, b) => (a.savedAt || 0) - (b.savedAt || 0));
+    const keysToDelete: string[] = [];
+    for (const e of allEntries) {
+      if (totalBytes <= maxBytes && remainingCount <= MAX_DISK_SEGMENT_COUNT) {
+        break;
+      }
+      keysToDelete.push(e.key);
+      totalBytes -= e.size || 0;
+      remainingCount -= 1;
+    }
+    if (keysToDelete.length === 0) return;
 
     await new Promise<void>((resolve) => {
       try {
-        const tx = db.transaction([SEGMENT_META_STORE, SEGMENT_STORE], "readwrite");
+        const tx = openReadWriteTx(db, [SEGMENT_META_STORE, SEGMENT_STORE]);
         const metaStore = tx.objectStore(SEGMENT_META_STORE);
         const segStore = tx.objectStore(SEGMENT_STORE);
-        const index = metaStore.index("savedAt");
-        const entries: CachedMetaRecord[] = [];
-
-        const cursorReq = index.openCursor();
-        cursorReq.onsuccess = () => {
-          const cursor = cursorReq.result;
-          if (cursor) {
-            const val = cursor.value as CachedMetaRecord;
-            entries.push({
-              key: val.key,
-              size: val.size || 0,
-              savedAt: val.savedAt || 0,
-            });
-            cursor.continue();
-          } else {
-            // entries are ordered oldest-first by savedAt
-            let totalBytes = entries.reduce((sum, e) => sum + e.size, 0);
-            let remainingCount = entries.length;
-            for (const e of entries) {
-              if (totalBytes <= maxBytes && remainingCount <= MAX_DISK_SEGMENT_COUNT) {
-                break;
-              }
-              metaStore.delete(e.key);
-              segStore.delete(e.key);
-              knownDiskKeys?.segments.delete(e.key);
-              totalBytes -= e.size;
-              remainingCount -= 1;
-            }
+        for (const k of keysToDelete) {
+          metaStore.delete(k);
+          segStore.delete(k);
+        }
+        tx.oncomplete = () => {
+          for (const k of keysToDelete) {
+            knownDiskKeys?.segments.delete(k);
           }
+          trackedSegmentBytes = Math.max(0, totalBytes);
+          trackedSegmentCount = Math.max(0, remainingCount);
+          resolve();
         };
-        tx.oncomplete = () => resolve();
         tx.onabort = () => resolve();
         tx.onerror = () => resolve();
       } catch {
@@ -585,7 +670,7 @@ function writeSegmentRecord(
     let quotaExceeded = false;
     try {
       const now = Date.now();
-      const tx = db.transaction([SEGMENT_STORE, SEGMENT_META_STORE], "readwrite");
+      const tx = openReadWriteTx(db, [SEGMENT_STORE, SEGMENT_META_STORE]);
       const record: CachedSegmentRecord = {
         key: url,
         bytes: copy,
@@ -599,7 +684,12 @@ function writeSegmentRecord(
         savedAt: now,
       } satisfies CachedMetaRecord);
       tx.oncomplete = () => {
-        knownDiskKeys?.segments.add(url);
+        const wasPresent = knownDiskKeys?.segments.has(url) ?? false;
+        recordDiskKeyAdd("segments", url);
+        if (!wasPresent && trackedSegmentBytes !== null && trackedSegmentCount !== null) {
+          trackedSegmentBytes += copy.byteLength;
+          trackedSegmentCount += 1;
+        }
         resolve({ ok: true, quotaExceeded: false });
       };
       tx.onabort = () => {
@@ -619,49 +709,45 @@ function writeSegmentRecord(
   });
 }
 
+async function scanAllCachedKeysFromDb(): Promise<DiskKeyIndex> {
+  const empty: DiskKeyIndex = { thumbs: new Set(), playlists: new Set(), segments: new Set() };
+  return withLiveDb<DiskKeyIndex>(empty, (db) => {
+    const tx = db.transaction([THUMB_STORE, PLAYLIST_STORE, SEGMENT_STORE], "readonly");
+    return new Promise((resolve) => {
+      const thumbs = new Set<string>();
+      const playlists = new Set<string>();
+      const segments = new Set<string>();
+      const fill = (req: IDBRequest<IDBValidKey[]>, target: Set<string>) => {
+        req.onsuccess = () => {
+          const arr = req.result as unknown[];
+          if (Array.isArray(arr)) {
+            for (const k of arr) {
+              if (typeof k === "string") target.add(k);
+            }
+          }
+        };
+      };
+      fill(tx.objectStore(THUMB_STORE).getAllKeys(), thumbs);
+      fill(tx.objectStore(PLAYLIST_STORE).getAllKeys(), playlists);
+      fill(tx.objectStore(SEGMENT_STORE).getAllKeys(), segments);
+      tx.oncomplete = () => resolve({ thumbs, playlists, segments });
+      tx.onabort = () => resolve({ thumbs, playlists, segments });
+      tx.onerror = () => resolve({ thumbs, playlists, segments });
+    });
+  });
+}
+
 export async function getAllCachedKeys(): Promise<{
   thumbs: Set<string>;
   playlists: Set<string>;
   segments: Set<string>;
 }> {
-  const db = await openDb();
-  if (!db) {
-    return { thumbs: new Set(), playlists: new Set(), segments: new Set() };
-  }
-
-  const readKeys = (storeName: string): Promise<Set<string>> =>
-    new Promise((resolve) => {
-      try {
-        const tx = db.transaction(storeName, "readonly");
-        const req = tx.objectStore(storeName).getAllKeys();
-        req.onsuccess = () => {
-          const out = new Set<string>();
-          const arr = req.result as unknown[];
-          if (Array.isArray(arr)) {
-            for (const k of arr) {
-              if (typeof k === "string") out.add(k);
-            }
-          }
-          resolve(out);
-        };
-        req.onerror = () => resolve(new Set());
-      } catch {
-        resolve(new Set());
-      }
-    });
-
-  const [thumbs, playlists, segments] = await Promise.all([
-    readKeys(THUMB_STORE),
-    readKeys(PLAYLIST_STORE),
-    readKeys(SEGMENT_STORE),
-  ]);
-  return { thumbs, playlists, segments };
+  if (knownDiskKeys) return knownDiskKeys;
+  return warmDiskKeyIndex();
 }
 
 export async function trimDiskCacheToLimit(): Promise<void> {
-  const db = await openDb();
-  if (!db) return;
-  await trimSegmentDiskCache(db).catch(() => undefined);
+  await withLiveDb<void>(undefined, (db) => trimSegmentDiskCache(db));
 }
 
 export async function putCachedSegmentBytes(
@@ -670,87 +756,144 @@ export async function putCachedSegmentBytes(
   skipTrim = false
 ): Promise<void> {
   if (buffer.byteLength <= 0 || buffer.byteLength > 40 * 1024 * 1024) return;
-  const db = await openDb();
-  if (!db) return;
-
-  const res = await writeSegmentRecord(db, url, buffer);
-  if (res.quotaExceeded) {
-    // Device storage is tight -> evict oldest 30% of current segment cache and retry once cleanly
-    const stats = await getDiskCacheStats().catch(() => null);
-    const targetBytes = stats
-      ? Math.max(32 * 1024 * 1024, Math.floor(stats.segmentBytes * 0.7))
-      : Math.floor(getDiskCacheLimitBytes() * 0.7);
-    await trimSegmentDiskCache(db, targetBytes).catch(() => undefined);
-    await writeSegmentRecord(db, url, buffer);
-  }
-
-  if (!skipTrim) {
-    segmentWritesSinceTrim += 1;
-    if (segmentWritesSinceTrim >= 40) {
-      segmentWritesSinceTrim = 0;
-      trimSegmentDiskCache(db).catch(() => undefined);
+  await withLiveDb<void>(undefined, async (db) => {
+    const res = await writeSegmentRecord(db, url, buffer);
+    if (res.quotaExceeded) {
+      const targetBytes =
+        trackedSegmentBytes !== null && trackedSegmentBytes > 0
+          ? Math.max(32 * 1024 * 1024, Math.floor(trackedSegmentBytes * 0.7))
+          : Math.floor(getDiskCacheLimitBytes() * 0.7);
+      await trimSegmentDiskCache(db, targetBytes).catch(() => undefined);
+      await writeSegmentRecord(db, url, buffer);
     }
-  }
+
+    if (!skipTrim) {
+      segmentWritesSinceTrim += 1;
+      if (segmentWritesSinceTrim >= 40) {
+        segmentWritesSinceTrim = 0;
+        trimSegmentDiskCache(db).catch(() => undefined);
+      }
+    }
+  });
 }
 
 export async function getDiskCacheStats(): Promise<DiskCacheStats> {
   const limitBytes = getDiskCacheLimitBytes();
-  const db = await openDb();
-  if (!db) {
-    return {
-      thumbCount: 0,
-      playlistCount: 0,
-      segmentCount: 0,
-      segmentBytes: 0,
-      totalBytes: 0,
-      limitBytes,
-      quotaBytes: null,
-    };
-  }
-
-  await ensureMetaBackfilled(db);
-
-  const scanMetaStore = (storeName: string): Promise<{ count: number; bytes: number }> =>
-    new Promise((resolve) => {
-      try {
-        const tx = db.transaction(storeName, "readonly");
-        const store = tx.objectStore(storeName);
-        let count = 0;
-        let bytes = 0;
-        const req = store.openCursor();
-        req.onsuccess = () => {
-          const cursor = req.result;
-          if (cursor) {
-            count += 1;
-            const val = cursor.value as { size?: number; bytes?: ArrayBuffer };
-            bytes += val.size ?? val.bytes?.byteLength ?? 0;
-            cursor.continue();
-          } else {
-            resolve({ count, bytes });
-          }
-        };
-        req.onerror = () => resolve({ count: 0, bytes: 0 });
-      } catch {
-        resolve({ count: 0, bytes: 0 });
-      }
-    });
-
-  const [thumbs, playlists, segments, quotaBytes] = await Promise.all([
-    scanMetaStore(THUMB_META_STORE),
-    scanMetaStore(PLAYLIST_STORE),
-    scanMetaStore(SEGMENT_META_STORE),
-    getBrowserStorageQuota(),
-  ]);
-
-  return {
-    thumbCount: thumbs.count,
-    playlistCount: playlists.count,
-    segmentCount: segments.count,
-    segmentBytes: segments.bytes,
-    totalBytes: thumbs.bytes + playlists.bytes + segments.bytes,
+  const emptyStats: DiskCacheStats = {
+    thumbCount: 0,
+    playlistCount: 0,
+    segmentCount: 0,
+    segmentBytes: 0,
+    totalBytes: 0,
     limitBytes,
-    quotaBytes,
+    quotaBytes: null,
   };
+  return withLiveDb<DiskCacheStats>(emptyStats, async (db) => {
+    await ensureMetaBackfilled(db);
+
+    const [totals, quotaBytes] = await Promise.all([
+      new Promise<{
+        thumbCount: number;
+        thumbBytes: number;
+        playlistCount: number;
+        playlistBytes: number;
+        segmentCount: number;
+        segmentBytes: number;
+      }>((resolve) => {
+        try {
+          const tx = db.transaction(
+            [THUMB_META_STORE, PLAYLIST_STORE, SEGMENT_META_STORE],
+            "readonly"
+          );
+          let thumbCount = 0;
+          let thumbBytes = 0;
+          let playlistCount = 0;
+          let playlistBytes = 0;
+          let segmentCount = 0;
+          let segmentBytes = 0;
+
+          const thumbReq = tx.objectStore(THUMB_META_STORE).getAll();
+          thumbReq.onsuccess = () => {
+            const arr = (thumbReq.result as CachedMetaRecord[]) || [];
+            thumbCount = arr.length;
+            for (const item of arr) thumbBytes += item.size || 0;
+          };
+
+          const segReq = tx.objectStore(SEGMENT_META_STORE).getAll();
+          segReq.onsuccess = () => {
+            const arr = (segReq.result as CachedMetaRecord[]) || [];
+            segmentCount = arr.length;
+            for (const item of arr) segmentBytes += item.size || 0;
+          };
+
+          const plReq = tx.objectStore(PLAYLIST_STORE).openCursor();
+          plReq.onsuccess = () => {
+            const cursor = plReq.result;
+            if (cursor) {
+              const key = typeof cursor.key === "string" ? cursor.key : "";
+              if (!key.startsWith("__")) {
+                playlistCount += 1;
+                const val = cursor.value as { bytes?: ArrayBuffer };
+                playlistBytes += val.bytes?.byteLength ?? 0;
+              }
+              cursor.continue();
+            }
+          };
+
+          tx.oncomplete = () =>
+            resolve({
+              thumbCount,
+              thumbBytes,
+              playlistCount,
+              playlistBytes,
+              segmentCount,
+              segmentBytes,
+            });
+          tx.onabort = () =>
+            resolve({
+              thumbCount: 0,
+              thumbBytes: 0,
+              playlistCount: 0,
+              playlistBytes: 0,
+              segmentCount: 0,
+              segmentBytes: 0,
+            });
+          tx.onerror = () =>
+            resolve({
+              thumbCount: 0,
+              thumbBytes: 0,
+              playlistCount: 0,
+              playlistBytes: 0,
+              segmentCount: 0,
+              segmentBytes: 0,
+            });
+        } catch {
+          resolve({
+            thumbCount: 0,
+            thumbBytes: 0,
+            playlistCount: 0,
+            playlistBytes: 0,
+            segmentCount: 0,
+            segmentBytes: 0,
+          });
+        }
+      }),
+      getBrowserStorageQuota(),
+    ]);
+
+    trackedSegmentBytes = totals.segmentBytes;
+    trackedSegmentCount = totals.segmentCount;
+
+    return {
+      thumbCount: totals.thumbCount,
+      playlistCount: totals.playlistCount,
+      segmentCount: totals.segmentCount,
+      segmentBytes: totals.segmentBytes,
+      totalBytes: totals.thumbBytes + totals.playlistBytes + totals.segmentBytes,
+      limitBytes,
+      quotaBytes,
+    };
+  });
 }
 
 export async function clearAllThumbDbCache(): Promise<void> {
@@ -774,6 +917,8 @@ export async function clearAllThumbDbCache(): Promise<void> {
           knownDiskKeys.playlists.clear();
           knownDiskKeys.segments.clear();
         }
+        trackedSegmentBytes = 0;
+        trackedSegmentCount = 0;
         resolve();
       };
       tx.onabort = () => resolve();
@@ -788,10 +933,10 @@ export async function saveCachedLibraryToDb(
   folderId: string,
   items: unknown[]
 ): Promise<void> {
-  if (!folderId || typeof TextEncoder === "undefined") return;
+  if (!folderId || !UTF8_ENCODER) return;
   try {
     const json = JSON.stringify(items);
-    const bytes = new TextEncoder().encode(json);
+    const bytes = UTF8_ENCODER.encode(json);
     await putCachedPlaylistBytes(`${LIBRARY_CACHE_KEY_PREFIX}${folderId}`, bytes);
   } catch {
     // Ignore serialization or IndexedDB write error
@@ -799,11 +944,11 @@ export async function saveCachedLibraryToDb(
 }
 
 export async function loadCachedLibraryFromDb<T>(folderId: string): Promise<T[] | null> {
-  if (!folderId || typeof TextDecoder === "undefined") return null;
+  if (!folderId || !UTF8_DECODER) return null;
   try {
     const bytes = await getCachedPlaylistBytes(`${LIBRARY_CACHE_KEY_PREFIX}${folderId}`);
     if (!bytes) return null;
-    const json = new TextDecoder("utf-8").decode(bytes);
+    const json = UTF8_DECODER.decode(bytes);
     const parsed = JSON.parse(json);
     return Array.isArray(parsed) ? (parsed as T[]) : null;
   } catch {

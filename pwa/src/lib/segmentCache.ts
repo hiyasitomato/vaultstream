@@ -40,10 +40,12 @@ interface InFlightEntry {
   promise: Promise<ArrayBuffer>;
   controller: AbortController;
   priority: "low" | "high";
+  promotedByMain: number;
 }
 
 const segmentLruCache = new Map<string, CachedSegmentEntry>();
 const inFlightPrefetches = new Map<string, InFlightEntry>();
+const inFlightMainLoads = new Map<string, Promise<ArrayBuffer>>();
 let totalCachedBytes = 0;
 let activeMainLoads = 0;
 
@@ -94,7 +96,7 @@ export function getSegmentCache(url: string): ArrayBuffer | null {
 
 export function abortLowPriorityPrefetches(keepUrl?: string): void {
   for (const [url, entry] of inFlightPrefetches.entries()) {
-    if (entry.priority === "low" && url !== keepUrl) {
+    if (entry.priority === "low" && entry.promotedByMain <= 0 && url !== keepUrl) {
       entry.controller.abort();
       inFlightPrefetches.delete(url);
     }
@@ -120,10 +122,26 @@ export function prefetchSegmentUrl(
   const cached = getSegmentCache(url);
   if (cached) return Promise.resolve(cached);
 
+  // Deduplicate against an already-running main HLS XHR download!
+  const mainRunning = inFlightMainLoads.get(url);
+  if (mainRunning) return mainRunning;
+
   const existing = inFlightPrefetches.get(url);
-  if (existing) return existing.promise;
+  if (existing) {
+    if (priority === "high" && existing.priority !== "high") {
+      existing.priority = "high";
+    }
+    return existing.promise;
+  }
 
   const controller = new AbortController();
+  const entry: InFlightEntry = {
+    promise: Promise.resolve(new ArrayBuffer(0)),
+    controller,
+    priority,
+    promotedByMain: 0,
+  };
+
   const promise = (async () => {
     // Check persistent iPad IndexedDB cache first (0ms network!)
     const diskHit = await getCachedSegmentBytes(url);
@@ -143,6 +161,7 @@ export function prefetchSegmentUrl(
       priority,
     } as RequestInit);
     if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
       throw new Error(`Prefetch HTTP ${res.status}`);
     }
     const buf = await res.arrayBuffer();
@@ -162,7 +181,8 @@ export function prefetchSegmentUrl(
   });
 
   promise.catch(() => undefined);
-  inFlightPrefetches.set(url, { promise, controller, priority });
+  entry.promise = promise;
+  inFlightPrefetches.set(url, entry);
   return promise;
 }
 
@@ -194,6 +214,7 @@ export async function cacheSegmentToDiskOnly(
     priority: "low",
   } as RequestInit);
   if (!res.ok) {
+    await res.body?.cancel().catch(() => undefined);
     throw new Error(`DiskCache HTTP ${res.status}`);
   }
   const buf = await res.arrayBuffer();
@@ -205,17 +226,20 @@ export async function cacheSegmentToDiskOnly(
  * Fast LRU-Cached Fragment Loader for hls.js using hardware WebCrypto AES-128 decryption.
  * - Uses native XHR/Fetch whole-segment delivery so hls.js stays on hardware WebCrypto AES
  *   (avoids slow JS SoftwareAES!).
- * - Aborts unrelated low-priority prefetches so the active seek/play segment gets 100% bandwidth.
+ * - Deduplicates against both in-flight prefetches AND in-flight main loads.
+ * - Aborts unrelated low-priority prefetches immediately so active seek/play gets 100% bandwidth.
  */
 export function createCachedDriveFragmentLoader(
-  accessToken: string,
-  HlsClass: typeof Hls
+  _accessToken: string,
+  HlsClass: typeof Hls,
+  trackMainLoad = true
 ): FragmentLoaderConstructor {
   const BaseLoader = HlsClass.DefaultConfig.loader;
 
   class CachedDriveFragmentLoader extends BaseLoader {
     private loadSeq = 0;
     private activeRelease: (() => void) | null = null;
+    private joinedPrefetchCleanup: (() => void) | null = null;
     private isDestroying = false;
 
     constructor(config: HlsConfig) {
@@ -224,6 +248,11 @@ export function createCachedDriveFragmentLoader(
 
     private cleanupLocalState(): void {
       this.loadSeq += 1;
+      if (this.joinedPrefetchCleanup) {
+        const clean = this.joinedPrefetchCleanup;
+        this.joinedPrefetchCleanup = null;
+        clean();
+      }
       if (this.activeRelease) {
         const rel = this.activeRelease;
         this.activeRelease = null;
@@ -253,13 +282,8 @@ export function createCachedDriveFragmentLoader(
       config: LoaderConfiguration,
       callbacks: LoaderCallbacks<FragmentLoaderContext>
     ): void {
-      this.loadSeq += 1;
+      this.cleanupLocalState();
       const seq = this.loadSeq;
-      if (this.activeRelease) {
-        const rel = this.activeRelease;
-        this.activeRelease = null;
-        rel();
-      }
       const url = context.url;
 
       if (!url.startsWith("https://www.googleapis.com/")) {
@@ -272,7 +296,7 @@ export function createCachedDriveFragmentLoader(
       }
 
       const deliverBuffer = (buffer: ArrayBuffer) => {
-        if (seq !== this.loadSeq) return;
+        if (seq !== this.loadSeq || this.isDestroying) return;
         const now = performance.now();
         const stats: LoaderStats = {
           aborted: false,
@@ -300,37 +324,78 @@ export function createCachedDriveFragmentLoader(
         return;
       }
 
-      // 2. Join already-running prefetch (zero duplicate download)
-      const inFlight = inFlightPrefetches.get(url);
-      if (inFlight) {
-        inFlight.priority = "high";
-        abortLowPriorityPrefetches(url);
-        inFlight.promise
+      // 2. Join an already-running main XHR load for the same URL (e.g. preview + main)
+      const runningMain = inFlightMainLoads.get(url);
+      if (runningMain) {
+        runningMain
           .then((buf) => deliverBuffer(buf))
           .catch(() => {
-            if (seq === this.loadSeq) {
+            if (seq === this.loadSeq && !this.isDestroying) {
               this.loadWithCacheHook(context, config, callbacks, seq);
             }
           });
         return;
       }
 
-      // 3. Check persistent L2 iPad IndexedDB cache (~2ms, survives app restarts!) before hitting Google Drive
+      // 3. Join already-running prefetch (zero duplicate download, with safe abort release!)
+      const inFlight = inFlightPrefetches.get(url);
+      if (inFlight) {
+        if (trackMainLoad) {
+          inFlight.promotedByMain += 1;
+          activeMainLoads += 1;
+          let releasedJoin = false;
+          const releaseJoin = () => {
+            if (releasedJoin) return;
+            releasedJoin = true;
+            inFlight.promotedByMain = Math.max(0, inFlight.promotedByMain - 1);
+            activeMainLoads = Math.max(0, activeMainLoads - 1);
+            if (this.joinedPrefetchCleanup === releaseJoin) {
+              this.joinedPrefetchCleanup = null;
+            }
+          };
+          this.joinedPrefetchCleanup = releaseJoin;
+          abortLowPriorityPrefetches(url);
+          inFlight.promise
+            .then((buf) => {
+              releaseJoin();
+              deliverBuffer(buf);
+            })
+            .catch(() => {
+              releaseJoin();
+              if (seq === this.loadSeq && !this.isDestroying) {
+                this.loadWithCacheHook(context, config, callbacks, seq);
+              }
+            });
+        } else {
+          inFlight.promise
+            .then((buf) => deliverBuffer(buf))
+            .catch(() => {
+              if (seq === this.loadSeq && !this.isDestroying) {
+                this.loadWithCacheHook(context, config, callbacks, seq);
+              }
+            });
+        }
+        return;
+      }
+
+      // 4. Free background bandwidth early on main loads before disk/network check
+      if (trackMainLoad) {
+        abortLowPriorityPrefetches(url);
+      }
+
+      // 5. Check persistent L2 iPad IndexedDB cache (~2ms, survives app restarts!) before hitting Google Drive
       getCachedSegmentBytes(url)
         .then((diskBuf) => {
-          if (seq !== this.loadSeq) return;
+          if (seq !== this.loadSeq || this.isDestroying) return;
           if (diskBuf) {
             putSegmentCache(url, diskBuf);
             deliverBuffer(diskBuf);
             return;
           }
-          // 4. Cache miss -> free bandwidth and fetch from Google Drive
-          abortLowPriorityPrefetches(url);
           this.loadWithCacheHook(context, config, callbacks, seq);
         })
         .catch(() => {
-          if (seq === this.loadSeq) {
-            abortLowPriorityPrefetches(url);
+          if (seq === this.loadSeq && !this.isDestroying) {
             this.loadWithCacheHook(context, config, callbacks, seq);
           }
         });
@@ -342,38 +407,62 @@ export function createCachedDriveFragmentLoader(
       callbacks: LoaderCallbacks<FragmentLoaderContext>,
       seq: number
     ): void {
-      if (seq !== this.loadSeq) return;
-      activeMainLoads += 1;
-      let released = false;
-      const release = () => {
-        if (!released) {
-          released = true;
+      if (seq !== this.loadSeq || this.isDestroying) return;
+      if (trackMainLoad) {
+        activeMainLoads += 1;
+      }
+      let resolveMain!: (buf: ArrayBuffer) => void;
+      let rejectMain!: (err: unknown) => void;
+      const mainPromise = new Promise<ArrayBuffer>((res, rej) => {
+        resolveMain = res;
+        rejectMain = rej;
+      });
+      mainPromise.catch(() => undefined);
+      const url = context.url;
+      if (!inFlightMainLoads.has(url)) {
+        inFlightMainLoads.set(url, mainPromise);
+      }
+
+      let settled = false;
+      const release = (result?: ArrayBuffer, err?: unknown) => {
+        if (settled) return;
+        settled = true;
+        if (trackMainLoad) {
           activeMainLoads = Math.max(0, activeMainLoads - 1);
-          if (this.activeRelease === release) {
-            this.activeRelease = null;
-          }
+        }
+        if (this.activeRelease === releaseOnAbort) {
+          this.activeRelease = null;
+        }
+        if (inFlightMainLoads.get(url) === mainPromise) {
+          inFlightMainLoads.delete(url);
+        }
+        if (result) {
+          resolveMain(result);
+        } else {
+          rejectMain(err ?? new DOMException("Aborted", "AbortError"));
         }
       };
-      this.activeRelease = release;
+      const releaseOnAbort = () => release();
+      this.activeRelease = releaseOnAbort;
 
       const wrappedCallbacks: LoaderCallbacks<FragmentLoaderContext> = {
         ...callbacks,
         onSuccess: (response, stats, ctx, networkDetails) => {
-          release();
+          let cachedBuf: ArrayBuffer | undefined;
           if (response.data instanceof ArrayBuffer) {
-            const copy = response.data.slice(0);
-            putSegmentCache(ctx.url, copy);
-            // Persist encrypted segment to iPad IndexedDB for instant replay on future launches!
-            putCachedSegmentBytes(ctx.url, copy).catch(() => undefined);
+            cachedBuf = response.data.slice(0);
+            putSegmentCache(ctx.url, cachedBuf);
+            putCachedSegmentBytes(ctx.url, cachedBuf).catch(() => undefined);
           }
+          release(cachedBuf);
           callbacks.onSuccess(response, stats, ctx, networkDetails);
         },
         onError: (response, ctx, networkDetails, stats) => {
-          release();
+          release(undefined, new Error(`HTTP ${response.code}`));
           callbacks.onError(response, ctx, networkDetails, stats);
         },
         onTimeout: (stats, ctx, networkDetails) => {
-          release();
+          release(undefined, new Error("Timeout"));
           callbacks.onTimeout(stats, ctx, networkDetails);
         },
         onAbort: (stats, ctx, networkDetails) => {
@@ -383,7 +472,6 @@ export function createCachedDriveFragmentLoader(
           }
         },
       };
-      void accessToken;
       try {
         super.load(
           context,
@@ -391,7 +479,7 @@ export function createCachedDriveFragmentLoader(
           wrappedCallbacks as unknown as LoaderCallbacks<LoaderContext>
         );
       } catch (err) {
-        release();
+        release(undefined, err);
         throw err;
       }
     }

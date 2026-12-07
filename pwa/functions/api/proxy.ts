@@ -79,13 +79,17 @@ function isPrivateOrBlockedHost(hostname: string): boolean {
   return false;
 }
 
+function isSafePublicUrlObj(url: URL): boolean {
+  if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+  if (url.username || url.password) return false;
+  if (isPrivateOrBlockedHost(url.hostname)) return false;
+  return true;
+}
+
 function parseSafePublicUrl(raw: string): URL | null {
   try {
     const url = new URL(raw.trim());
-    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
-    if (url.username || url.password) return null;
-    if (isPrivateOrBlockedHost(url.hostname)) return null;
-    return url;
+    return isSafePublicUrlObj(url) ? url : null;
   } catch {
     return null;
   }
@@ -135,18 +139,18 @@ function rewriteM3u8Playlist(
       if (trimmed.startsWith("#")) {
         return line.replace(/URI="([^"]+)"/gi, (_, rawUri: string) => {
           try {
-            const abs = new URL(rawUri, playlistUrl).toString();
-            if (!parseSafePublicUrl(abs)) return `URI="${rawUri}"`;
-            return `URI="${buildProxyUrl(proxyOrigin, abs, referer)}"`;
+            const absUrl = new URL(rawUri, playlistUrl);
+            if (!isSafePublicUrlObj(absUrl)) return `URI="${rawUri}"`;
+            return `URI="${buildProxyUrl(proxyOrigin, absUrl.toString(), referer)}"`;
           } catch {
             return `URI="${rawUri}"`;
           }
         });
       }
       try {
-        const abs = new URL(trimmed, playlistUrl).toString();
-        if (!parseSafePublicUrl(abs)) return line;
-        return buildProxyUrl(proxyOrigin, abs, referer);
+        const absUrl = new URL(trimmed, playlistUrl);
+        if (!isSafePublicUrlObj(absUrl)) return line;
+        return buildProxyUrl(proxyOrigin, absUrl.toString(), referer);
       } catch {
         return line;
       }
@@ -164,20 +168,28 @@ async function fetchFollowingSafeRedirects(
   method: string,
   headers: Headers,
   requestSignal?: AbortSignal
-): Promise<{ response: Response; finalUrl: URL }> {
+): Promise<{ response: Response; finalUrl: URL; releaseAbort: () => void }> {
   let currentUrl = initialUrl;
+  const deadline = Date.now() + UPSTREAM_TIMEOUT_MS;
 
   for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop += 1) {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0 || requestSignal?.aborted) {
+      throw new Error("UPSTREAM_TIMEOUT");
+    }
+
     const controller = new AbortController();
     const onReqAbort = () => controller.abort();
     if (requestSignal) {
-      if (requestSignal.aborted) {
-        controller.abort();
-      } else {
-        requestSignal.addEventListener("abort", onReqAbort, { once: true });
-      }
+      requestSignal.addEventListener("abort", onReqAbort, { once: true });
     }
-    const timer = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
+    const timer = setTimeout(() => controller.abort(), remainingMs);
+    const releaseAbort = () => {
+      clearTimeout(timer);
+      if (requestSignal) {
+        requestSignal.removeEventListener("abort", onReqAbort);
+      }
+    };
 
     let res: Response;
     try {
@@ -187,14 +199,13 @@ async function fetchFollowingSafeRedirects(
         redirect: "manual",
         signal: controller.signal,
       });
-    } finally {
-      clearTimeout(timer);
-      if (requestSignal) {
-        requestSignal.removeEventListener("abort", onReqAbort);
-      }
+    } catch (err) {
+      releaseAbort();
+      throw err;
     }
 
     if (res.status >= 300 && res.status < 400) {
+      releaseAbort();
       const location = res.headers.get("location");
       await res.body?.cancel().catch(() => undefined);
       if (!location || hop === MAX_REDIRECT_HOPS) {
@@ -213,7 +224,7 @@ async function fetchFollowingSafeRedirects(
       continue;
     }
 
-    return { response: res, finalUrl: currentUrl };
+    return { response: res, finalUrl: currentUrl, releaseAbort };
   }
 
   throw new Error("TOO_MANY_REDIRECTS");
@@ -222,7 +233,8 @@ async function fetchFollowingSafeRedirects(
 async function readTextWithLimit(res: Response, maxBytes: number): Promise<string> {
   if (!res.body) return "";
   const reader = res.body.getReader();
-  const chunks: Uint8Array[] = [];
+  const decoder = new TextDecoder("utf-8");
+  const parts: string[] = [];
   let total = 0;
   try {
     while (true) {
@@ -232,25 +244,21 @@ async function readTextWithLimit(res: Response, maxBytes: number): Promise<strin
       if (total + value.byteLength > maxBytes) {
         const remaining = maxBytes - total;
         if (remaining > 0) {
-          chunks.push(value.subarray(0, remaining));
+          parts.push(decoder.decode(value.subarray(0, remaining), { stream: true }));
           total += remaining;
         }
         await reader.cancel().catch(() => undefined);
         break;
       }
-      chunks.push(value);
+      parts.push(decoder.decode(value, { stream: true }));
       total += value.byteLength;
     }
   } finally {
     reader.releaseLock();
   }
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const c of chunks) {
-    merged.set(c, offset);
-    offset += c.byteLength;
-  }
-  return new TextDecoder("utf-8").decode(merged);
+  const tail = decoder.decode();
+  if (tail) parts.push(tail);
+  return parts.join("");
 }
 
 export async function onRequest(context: { request: Request }): Promise<Response> {
@@ -292,9 +300,18 @@ export async function onRequest(context: { request: Request }): Promise<Response
     if (rangeHeader) {
       upstreamHeaders.set("Range", rangeHeader);
     }
+    const ifNoneMatch = context.request.headers.get("If-None-Match");
+    if (ifNoneMatch) {
+      upstreamHeaders.set("If-None-Match", ifNoneMatch);
+    }
+    const ifModifiedSince = context.request.headers.get("If-Modified-Since");
+    if (ifModifiedSince) {
+      upstreamHeaders.set("If-Modified-Since", ifModifiedSince);
+    }
 
     let upstreamRes: Response;
     let finalUrl: URL;
+    let releaseAbort: () => void;
     try {
       const fetched = await fetchFollowingSafeRedirects(
         targetUrl,
@@ -304,6 +321,7 @@ export async function onRequest(context: { request: Request }): Promise<Response
       );
       upstreamRes = fetched.response;
       finalUrl = fetched.finalUrl;
+      releaseAbort = fetched.releaseAbort;
     } catch (err) {
       const msg = err instanceof Error ? err.message : "unknown";
       if (msg === "BLOCKED_REDIRECT") {
@@ -323,7 +341,12 @@ export async function onRequest(context: { request: Request }): Promise<Response
       /mpegurl/i.test(rawContentType) || /\.m3u8(?:$|[?#])/i.test(finalUrl.pathname);
 
     if (looksLikeM3u8 && upstreamRes.ok && context.request.method === "GET") {
-      const playlistText = await readTextWithLimit(upstreamRes, MAX_M3U8_BYTES);
+      let playlistText: string;
+      try {
+        playlistText = await readTextWithLimit(upstreamRes, MAX_M3U8_BYTES);
+      } finally {
+        releaseAbort();
+      }
       if (playlistText.includes("#EXTM3U")) {
         const rewritten = rewriteM3u8Playlist(
           playlistText,
@@ -356,14 +379,27 @@ export async function onRequest(context: { request: Request }): Promise<Response
       });
     }
 
+    // For streaming media passthrough, release the initial header timeout so large videos aren't cut off at 25s
+    releaseAbort();
+
     const resHeaders = new Headers({ ...CORS_HEADERS, ...SECURITY_HEADERS });
     const safeMime = isSafeInlineMediaMime(rawContentType);
     resHeaders.set("Content-Type", safeMime ? rawContentType : "application/octet-stream");
 
-    const copyHeaders = ["content-length", "content-range", "accept-ranges", "etag", "last-modified"];
+    const copyHeaders = [
+      "content-length",
+      "content-range",
+      "accept-ranges",
+      "etag",
+      "last-modified",
+      "cache-control",
+    ];
     for (const h of copyHeaders) {
       const val = upstreamRes.headers.get(h);
       if (val) resHeaders.set(h, val);
+    }
+    if (!resHeaders.has("Cache-Control") && safeMime && upstreamRes.ok) {
+      resHeaders.set("Cache-Control", "public, max-age=300");
     }
     if (!resHeaders.has("Accept-Ranges")) {
       resHeaders.set("Accept-Ranges", "bytes");

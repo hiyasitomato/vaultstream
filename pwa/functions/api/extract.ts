@@ -122,7 +122,8 @@ function parseSafePublicUrl(raw: string): URL | null {
 async function fetchWithTimeout(
   url: string,
   init: RequestInit = {},
-  timeoutMs = 7000
+  timeoutMs = 7000,
+  externalSignal?: AbortSignal
 ): Promise<Response> {
   const initialUrl = parseSafePublicUrl(url);
   if (!initialUrl) {
@@ -130,10 +131,19 @@ async function fetchWithTimeout(
   }
   let currentUrl = initialUrl;
   const maxHops = 5;
+  const deadline = Date.now() + timeoutMs;
 
   for (let hop = 0; hop <= maxHops; hop += 1) {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0 || externalSignal?.aborted) {
+      throw new Error("Upstream timeout");
+    }
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal) {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    const timer = setTimeout(() => controller.abort(), remainingMs);
     let res: Response;
     try {
       res = await fetch(currentUrl.toString(), {
@@ -143,6 +153,9 @@ async function fetchWithTimeout(
       });
     } finally {
       clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener("abort", onExternalAbort);
+      }
     }
 
     if (res.status >= 300 && res.status < 400) {
@@ -172,7 +185,8 @@ async function fetchWithTimeout(
 async function readTextWithLimit(res: Response, maxBytes: number): Promise<string> {
   if (!res.body) return "";
   const reader = res.body.getReader();
-  const chunks: Uint8Array[] = [];
+  const decoder = new TextDecoder("utf-8");
+  const parts: string[] = [];
   let total = 0;
   try {
     while (true) {
@@ -182,25 +196,21 @@ async function readTextWithLimit(res: Response, maxBytes: number): Promise<strin
       if (total + value.byteLength > maxBytes) {
         const remaining = maxBytes - total;
         if (remaining > 0) {
-          chunks.push(value.subarray(0, remaining));
+          parts.push(decoder.decode(value.subarray(0, remaining), { stream: true }));
           total += remaining;
         }
         await reader.cancel().catch(() => undefined);
         break;
       }
-      chunks.push(value);
+      parts.push(decoder.decode(value, { stream: true }));
       total += value.byteLength;
     }
   } finally {
     reader.releaseLock();
   }
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const c of chunks) {
-    merged.set(c, offset);
-    offset += c.byteLength;
-  }
-  return new TextDecoder("utf-8").decode(merged);
+  const tail = decoder.decode();
+  if (tail) parts.push(tail);
+  return parts.join("");
 }
 
 function decodeEscapedUrl(raw: string): string {
@@ -344,9 +354,15 @@ async function tryExtractYouTube(targetUrl: URL, videoId: string): Promise<Extra
     }>;
   };
 
+  const pipedControllers = pipedApis.map(() => new AbortController());
   const pipedPromise = Promise.any(
-    pipedApis.map(async (apiBase) => {
-      const res = await fetchWithTimeout(`${apiBase}/streams/${videoId}`, {}, 4500);
+    pipedApis.map(async (apiBase, idx) => {
+      const res = await fetchWithTimeout(
+        `${apiBase}/streams/${videoId}`,
+        {},
+        4500,
+        pipedControllers[idx].signal
+      );
       if (!res.ok) {
         await res.body?.cancel().catch(() => undefined);
         throw new Error(`HTTP ${res.status}`);
@@ -356,6 +372,10 @@ async function tryExtractYouTube(targetUrl: URL, videoId: string): Promise<Extra
         Boolean(data.hls) ||
         Boolean(data.videoStreams?.some((vs) => vs.url && !vs.videoOnly));
       if (!hasAny) throw new Error("No streams");
+      // Abort losing Piped mirrors immediately so Cloudflare Worker sockets aren't wasted
+      pipedControllers.forEach((c, i) => {
+        if (i !== idx) c.abort();
+      });
       return data;
     })
   ).catch(() => null);
@@ -403,10 +423,20 @@ async function tryExtractTwitter(targetUrl: URL): Promise<ExtractedVideoInfo | n
     `https://api.fxtwitter.com/status/${statusId}`,
     `https://api.vxtwitter.com/Twitter/status/${statusId}`,
   ];
-  for (const ep of endpoints) {
-    try {
-      const res = await fetchWithTimeout(ep, { headers: { "User-Agent": BROWSER_UA } }, 6000);
-      if (!res.ok) continue;
+  const controllers = endpoints.map(() => new AbortController());
+
+  return Promise.any(
+    endpoints.map(async (ep, idx): Promise<ExtractedVideoInfo> => {
+      const res = await fetchWithTimeout(
+        ep,
+        { headers: { "User-Agent": BROWSER_UA } },
+        6000,
+        controllers[idx].signal
+      );
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => undefined);
+        throw new Error(`HTTP ${res.status}`);
+      }
       const data = (await res.json()) as {
         tweet?: {
           text?: string;
@@ -472,22 +502,23 @@ async function tryExtractTwitter(targetUrl: URL): Promise<ExtractedVideoInfo | n
         }
       }
 
-      if (streams.length > 0) {
-        return {
-          sourceUrl: targetUrl.toString(),
-          site: "X (Twitter)",
-          title,
-          thumbnailUrl,
-          duration,
-          refererOrigin: "https://x.com",
-          streams: sortStreams(streams),
-        };
+      if (streams.length === 0) {
+        throw new Error("No video streams");
       }
-    } catch {
-      // try next API
-    }
-  }
-  return null;
+      controllers.forEach((c, i) => {
+        if (i !== idx) c.abort();
+      });
+      return {
+        sourceUrl: targetUrl.toString(),
+        site: "X (Twitter)",
+        title,
+        thumbnailUrl,
+        duration,
+        refererOrigin: "https://x.com",
+        streams: sortStreams(streams),
+      };
+    })
+  ).catch(() => null);
 }
 
 async function tryExtractTikTok(targetUrl: URL): Promise<ExtractedVideoInfo | null> {
@@ -497,7 +528,10 @@ async function tryExtractTikTok(targetUrl: URL): Promise<ExtractedVideoInfo | nu
       { headers: { "User-Agent": BROWSER_UA } },
       7000
     );
-    if (!res.ok) return null;
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
+      return null;
+    }
     const json = (await res.json()) as {
       code?: number;
       data?: {
@@ -541,7 +575,10 @@ async function tryExtractReddit(targetUrl: URL): Promise<ExtractedVideoInfo | nu
       { headers: { "User-Agent": BROWSER_UA } },
       6000
     );
-    if (!res.ok) return null;
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
+      return null;
+    }
     const listings = (await res.json()) as Array<{
       data?: {
         children?: Array<{
@@ -609,6 +646,7 @@ async function tryExtractDailymotion(targetUrl: URL): Promise<ExtractedVideoInfo
       6000
     );
     if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
       return {
         sourceUrl: targetUrl.toString(),
         site: "Dailymotion",
@@ -690,6 +728,8 @@ async function tryExtractVimeo(targetUrl: URL): Promise<ExtractedVideoInfo | nul
       for (const cdn of Object.values(cfg.request?.files?.hls?.cdns ?? {})) {
         addStream(streams, seen, cdn.url, "HLS", "hls");
       }
+    } else {
+      await res.body?.cancel().catch(() => undefined);
     }
   } catch {
     // fallback to embed
@@ -786,15 +826,22 @@ function extractStreamsAndMetaFromHtml(html: string, pageUrl: URL): {
   const streams: ExtractedStream[] = [];
   const seen = new Set<string>();
 
+  // Scan only <head> (or first 64 KB) for OG/title meta tags instead of scanning 1.5 MB HTML 5x!
+  const headEndIdx = html.search(/<\/head>/i);
+  const headSlice =
+    headEndIdx > 0 && headEndIdx < 131_072
+      ? html.slice(0, headEndIdx + 7)
+      : html.slice(0, 65_536);
+
   const ogTitle =
-    html.match(/<meta[^>]+(?:property|name)=["']og:title["'][^>]+content=["']([^"']+)["']/i)?.[1] ??
-    html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["']og:title["']/i)?.[1] ??
-    html.match(/<title[^>]*>([^<]+)<\/title>/i)?.[1];
+    headSlice.match(/<meta[^>]+(?:property|name)=["']og:title["'][^>]+content=["']([^"']+)["']/i)?.[1] ??
+    headSlice.match(/<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["']og:title["']/i)?.[1] ??
+    headSlice.match(/<title[^>]*>([^<]+)<\/title>/i)?.[1];
   const title = ogTitle ? decodeHtmlEntities(ogTitle) : undefined;
 
   const ogImage =
-    html.match(/<meta[^>]+(?:property|name)=["']og:image["'][^>]+content=["']([^"']+)["']/i)?.[1] ??
-    html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["']og:image["']/i)?.[1] ??
+    headSlice.match(/<meta[^>]+(?:property|name)=["']og:image["'][^>]+content=["']([^"']+)["']/i)?.[1] ??
+    headSlice.match(/<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["']og:image["']/i)?.[1] ??
     html.match(/<video[^>]+poster=["']([^"']+)["']/i)?.[1];
   let thumbnailUrl: string | undefined;
   if (ogImage) {
@@ -807,7 +854,7 @@ function extractStreamsAndMetaFromHtml(html: string, pageUrl: URL): {
 
   let embedUrl: string | undefined;
   const ogVideo =
-    html.match(/<meta[^>]+property=["']og:video(?::secure_url|:url)?["'][^>]+content=["']([^"']+)["']/gi) ??
+    headSlice.match(/<meta[^>]+property=["']og:video(?::secure_url|:url)?["'][^>]+content=["']([^"']+)["']/gi) ??
     [];
   for (const tag of ogVideo) {
     const m = tag.match(/content=["']([^"']+)["']/i);
@@ -846,8 +893,9 @@ function extractStreamsAndMetaFromHtml(html: string, pageUrl: URL): {
     }
   }
 
-  // Catch-all literal http(s)://...mp4 or ...m3u8 URLs in HTML/inline JSON
-  const genericMediaRe = /https?:\\?\/\\?\/[^\s"'<>\\`]+?\.(?:mp4|m3u8)(?:\?[^\s"'<>\\`]*)?/gi;
+  // Catch-all literal http(s)://...mp4 or ...m3u8 URLs in HTML/inline JSON (bounded to prevent backtracking)
+  const genericMediaRe =
+    /https?:\\?\/\\?\/[^\s"'<>\\`]{4,1000}?\.(?:mp4|m3u8)(?:\?[^\s"'<>\\`]{0,500})?/gi;
   let gm: RegExpExecArray | null;
   let count = 0;
   while ((gm = genericMediaRe.exec(html)) !== null && count < 30) {

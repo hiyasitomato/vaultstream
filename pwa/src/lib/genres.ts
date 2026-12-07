@@ -275,39 +275,50 @@ const COMPILED_GENRE_RULES = GENRE_RULES.map((rule) => ({
   keywords: rule.keywords.map((kw) => kw.normalize("NFKC").toLowerCase()),
 }));
 
-export function extractAutoGenres(
-  video: VaultVideoItem,
-  allowedCustomGenres?: Set<string>
-): string[] {
-  const safeTitle = typeof video?.title === "string" ? video.title : "";
-  const haystack = `${safeTitle} ${video?.sourceFileName ?? ""}`.normalize("NFKC").toLowerCase();
-  const matched = new Set<string>();
+const autoGenresCache = new WeakMap<VaultVideoItem, string[]>();
+const EMPTY_AUTO_GENRES: string[] = [];
 
-  if (Array.isArray(video?.manifest?.genres)) {
+function computeAllAutoGenres(video: VaultVideoItem): string[] {
+  const cached = autoGenresCache.get(video);
+  if (cached) return cached;
+
+  const hasManifestGenres = Array.isArray(video?.manifest?.genres) && video.manifest.genres.length > 0;
+  if (!hasManifestGenres && COMPILED_GENRE_RULES.length === 0) {
+    autoGenresCache.set(video, EMPTY_AUTO_GENRES);
+    return EMPTY_AUTO_GENRES;
+  }
+
+  const matched = new Set<string>();
+  if (hasManifestGenres && video.manifest?.genres) {
     for (const g of video.manifest.genres) {
       if (typeof g !== "string") continue;
       const trimmed = g.trim();
-      if (
-        trimmed &&
-        (!allowedCustomGenres ||
-          allowedCustomGenres.has(trimmed) ||
-          CATEGORY_TAG_SET.has(trimmed))
-      ) {
-        matched.add(trimmed);
+      if (trimmed) matched.add(trimmed);
+    }
+  }
+
+  if (COMPILED_GENRE_RULES.length > 0) {
+    const safeTitle = typeof video?.title === "string" ? video.title : "";
+    const haystack = `${safeTitle} ${video?.sourceFileName ?? ""}`.normalize("NFKC").toLowerCase();
+    for (const rule of COMPILED_GENRE_RULES) {
+      if (rule.keywords.some((kw) => haystack.includes(kw))) {
+        matched.add(rule.name);
       }
     }
   }
 
-  for (const rule of COMPILED_GENRE_RULES) {
-    if (allowedCustomGenres && !allowedCustomGenres.has(rule.name)) {
-      continue;
-    }
-    if (rule.keywords.some((kw) => haystack.includes(kw))) {
-      matched.add(rule.name);
-    }
-  }
+  const out = matched.size > 0 ? Array.from(matched) : EMPTY_AUTO_GENRES;
+  autoGenresCache.set(video, out);
+  return out;
+}
 
-  return Array.from(matched);
+export function extractAutoGenres(
+  video: VaultVideoItem,
+  allowedCustomGenres?: Set<string>
+): string[] {
+  const all = computeAllAutoGenres(video);
+  if (!allowedCustomGenres || all.length === 0) return all;
+  return all.filter((g) => allowedCustomGenres.has(g) || CATEGORY_TAG_SET.has(g));
 }
 
 export function getEffectiveGenres(
@@ -318,13 +329,16 @@ export function getEffectiveGenres(
 ): string[] {
   const removed = userMeta?.removedGenres?.length ? new Set(userMeta.removedGenres) : null;
   const allowedSet = getCachedAllowedGenreSet(customGenres);
-  const result = new Set<string>();
+  const autoList = useAutoGenres ? extractAutoGenres(video, allowedSet) : EMPTY_AUTO_GENRES;
 
-  if (useAutoGenres) {
-    for (const g of extractAutoGenres(video, allowedSet)) {
-      if (!removed?.has(g)) {
-        result.add(g);
-      }
+  if (!removed && (!userMeta?.addedGenres || userMeta.addedGenres.length === 0)) {
+    return autoList;
+  }
+
+  const result = new Set<string>();
+  for (const g of autoList) {
+    if (!removed?.has(g)) {
+      result.add(g);
     }
   }
 

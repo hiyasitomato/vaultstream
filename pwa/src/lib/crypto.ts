@@ -6,6 +6,8 @@ import {
 import type { VaultConfig } from "./types";
 
 const CHECK_PLAINTEXT = "VAULTSTREAM_E2EE_V2";
+const UTF8_ENCODER = new TextEncoder();
+const UTF8_DECODER = new TextDecoder("utf-8");
 const sessionMasterKeyCache = new Map<string, CryptoKey>();
 
 export function clearCryptoKeyCache(): void {
@@ -17,7 +19,7 @@ async function computeUnlockFingerprint(
   passphrase: string,
   config: VaultConfig
 ): Promise<string> {
-  const material = new TextEncoder().encode(
+  const material = UTF8_ENCODER.encode(
     `${passphrase}\0${config.salt}\0${config.iterations || 100000}\0${config.check}`
   );
   const digest = await window.crypto.subtle.digest("SHA-256", material);
@@ -66,25 +68,20 @@ export async function deriveMasterKey(
   saltBase64: string,
   iterations = 100000
 ): Promise<CryptoKey> {
-  const enc = new TextEncoder();
   const keyMaterial = await window.crypto.subtle.importKey(
     "raw",
-    enc.encode(passphrase),
+    UTF8_ENCODER.encode(passphrase),
     { name: "PBKDF2" },
     false,
     ["deriveKey"]
   );
 
   const saltBytes = base64ToUint8Array(saltBase64);
-  const saltBuffer = saltBytes.buffer.slice(
-    saltBytes.byteOffset,
-    saltBytes.byteOffset + saltBytes.byteLength
-  ) as ArrayBuffer;
 
   return window.crypto.subtle.deriveKey(
     {
       name: "PBKDF2",
-      salt: saltBuffer,
+      salt: saltBytes as BufferSource,
       iterations,
       hash: "SHA-256",
     },
@@ -100,17 +97,10 @@ export async function encryptAesGcmBytes(
   masterKey: CryptoKey
 ): Promise<Uint8Array> {
   const iv = window.crypto.getRandomValues(new Uint8Array(12));
-  const plainInput: BufferSource =
-    plainBytes.byteOffset === 0 && plainBytes.byteLength === plainBytes.buffer.byteLength
-      ? (plainBytes.buffer as ArrayBuffer)
-      : (plainBytes.buffer.slice(
-          plainBytes.byteOffset,
-          plainBytes.byteOffset + plainBytes.byteLength
-        ) as ArrayBuffer);
   const cipherBuffer = await window.crypto.subtle.encrypt(
     { name: "AES-GCM", iv },
     masterKey,
-    plainInput
+    plainBytes as BufferSource
   );
   const cipherBytes = new Uint8Array(cipherBuffer);
   const combined = new Uint8Array(12 + cipherBytes.byteLength);
@@ -123,7 +113,7 @@ export async function encryptAesGcmText(
   plainText: string,
   masterKey: CryptoKey
 ): Promise<Uint8Array> {
-  return encryptAesGcmBytes(new TextEncoder().encode(plainText), masterKey);
+  return encryptAesGcmBytes(UTF8_ENCODER.encode(plainText), masterKey);
 }
 
 export async function decryptAesGcmBytes(
@@ -149,7 +139,7 @@ export async function decryptAesGcmText(
   masterKey: CryptoKey
 ): Promise<string> {
   const plainBytes = await decryptAesGcmBytes(encryptedPayload, masterKey);
-  return new TextDecoder("utf-8").decode(plainBytes);
+  return UTF8_DECODER.decode(plainBytes);
 }
 
 export async function unlockVaultWithPassphrase(

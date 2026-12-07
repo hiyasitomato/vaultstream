@@ -97,7 +97,10 @@ const PickerThumb = memo(function PickerThumb({
   );
   useEffect(() => {
     let active = true;
-    if (!item.thumbnailFileId) return;
+    if (!item.thumbnailFileId) {
+      setUrl(null);
+      return;
+    }
     const sync = getSyncCachedThumbnailUrl(
       item.thumbnailFileId,
       Boolean(item.encrypted),
@@ -154,6 +157,7 @@ const LazyVerticalMangaPage = memo(function LazyVerticalMangaPage({
   fileId,
   mimeType,
   pageNumber,
+  isNearActive,
   accessToken,
   encrypted,
   masterKey,
@@ -163,6 +167,7 @@ const LazyVerticalMangaPage = memo(function LazyVerticalMangaPage({
   fileId: string;
   mimeType?: string;
   pageNumber: number;
+  isNearActive: boolean;
   accessToken: string;
   encrypted: boolean;
   masterKey: CryptoKey | null;
@@ -174,6 +179,7 @@ const LazyVerticalMangaPage = memo(function LazyVerticalMangaPage({
     getSyncCachedMangaPageUrl(fileId, encrypted)
   );
   const [inView, setInView] = useState(() => Boolean(url));
+  const [aspectRatio, setAspectRatio] = useState<number | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
 
   useEffect(() => {
@@ -198,9 +204,14 @@ const LazyVerticalMangaPage = memo(function LazyVerticalMangaPage({
   }, [pageNumber, onVisible]);
 
   useEffect(() => {
-    if (!inView) return;
+    if (!inView || !isNearActive) return;
+    const syncHit = getSyncCachedMangaPageUrl(fileId, encrypted);
+    if (syncHit) {
+      setUrl(syncHit);
+      return;
+    }
     let active = true;
-    driveFetchMangaPageUrl(fileId, accessToken, encrypted, masterKey, mimeType)
+    driveFetchMangaPageUrl(fileId, accessToken, encrypted, masterKey, mimeType, "low")
       .then((u) => {
         if (active) setUrl(u);
       })
@@ -212,21 +223,34 @@ const LazyVerticalMangaPage = memo(function LazyVerticalMangaPage({
     return () => {
       active = false;
     };
-  }, [inView, fileId, accessToken, encrypted, masterKey, mimeType, onAuthExpired, retryNonce]);
+  }, [inView, isNearActive, fileId, accessToken, encrypted, masterKey, mimeType, onAuthExpired, retryNonce]);
+
+  const shouldRenderImg = Boolean(url && isNearActive);
 
   return (
     <div
       ref={ref}
+      style={
+        !shouldRenderImg && aspectRatio
+          ? { aspectRatio: String(aspectRatio) }
+          : undefined
+      }
       className={`relative flex w-full max-w-4xl items-center justify-center ${
-        url ? "min-h-0 bg-transparent" : "min-h-[320px] bg-black/40"
+        shouldRenderImg ? "min-h-0 bg-transparent" : aspectRatio ? "bg-[#060609]" : "min-h-[320px] bg-black/40"
       }`}
     >
-      {url ? (
+      {shouldRenderImg && url ? (
         // eslint-disable-next-line @next/next/no-img-element
         <img
           src={url}
           alt={`Page ${pageNumber}`}
           decoding="async"
+          onLoad={(e) => {
+            const img = e.currentTarget;
+            if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+              setAspectRatio(img.naturalWidth / img.naturalHeight);
+            }
+          }}
           onError={() => {
             if (retryNonce < 1) {
               setUrl(null);
@@ -238,8 +262,8 @@ const LazyVerticalMangaPage = memo(function LazyVerticalMangaPage({
         />
       ) : (
         <div className="flex flex-col items-center gap-2 py-24 text-zinc-500">
-          <Loader2 className="h-6 w-6 animate-spin text-rose-500" />
-          <span className="font-mono text-xs">{pageNumber} P 読み込み中...</span>
+          {!url && <Loader2 className="h-6 w-6 animate-spin text-rose-500" />}
+          <span className="font-mono text-xs">{pageNumber} P</span>
         </div>
       )}
     </div>
@@ -372,18 +396,20 @@ export default function MangaReaderModal({
 
   // Prewarm next volume / next queue item in background when nearing the end of the current manga
   useEffect(() => {
+    if (lastMangaIdRef.current !== manga.id) return;
     const target = nextQueueItem ?? nextManga;
     if (!target || totalPages === 0 || pageIdx < Math.max(0, totalPages - 5)) return;
     prewarmVideoForInstantPlay(target, accessToken, masterKey, 0, "low");
-  }, [nextQueueItem, nextManga, totalPages, pageIdx, accessToken, masterKey]);
+  }, [manga.id, nextQueueItem, nextManga, totalPages, pageIdx, accessToken, masterKey]);
 
   const pickableVideos = useMemo(() => {
+    if (!videoPickerOpen) return [];
     const q = videoPickerQuery.trim().toLowerCase();
     return allVideos
       .filter((v) => v.kind !== "manga")
       .filter((v) => (!q ? true : v.title.toLowerCase().includes(q)))
       .slice(0, 60);
-  }, [allVideos, videoPickerQuery]);
+  }, [videoPickerOpen, allVideos, videoPickerQuery]);
 
   // Loaded page URLs map scoped by manga.id (zero 1-frame flash of previous manga when switching!)
   const [pageUrlsState, setPageUrlsState] = useState<{
@@ -431,6 +457,12 @@ export default function MangaReaderModal({
     onAuthExpiredRef.current = onAuthExpired;
   }, [onAuthExpired]);
 
+  const stableOnAuthExpired = useCallback(() => {
+    onAuthExpiredRef.current();
+  }, []);
+  const loadingCurrentRef = useRef(true);
+  const decodedWarmImgsRef = useRef<Map<string, HTMLImageElement>>(new Map());
+
   // Reset ONLY when actually switching to a different manga (NEVER when our own progress saves!)
   useEffect(() => {
     if (lastMangaIdRef.current === manga.id) return;
@@ -450,23 +482,73 @@ export default function MangaReaderModal({
   const safePageIdx = totalPages > 0 ? Math.min(totalPages - 1, Math.max(0, pageIdx)) : 0;
   const stepSize = spreadMode === "double" && readingMode !== "vertical" ? 2 : 1;
 
-  // Save reading progress whenever page changes (guarded against stale pageIdx on manga switch!)
+  // Debounced reading progress persistence (avoids full-app re-render & sync localStorage write on every flip!)
+  const progressFlushRef = useRef<{ mangaId: string; page: number; total: number; inc: boolean } | null>(null);
   useEffect(() => {
     if (totalPages <= 0 || lastMangaIdRef.current !== manga.id) return;
-    const saved = saveVideoProgress(manga.id, safePageIdx + 1, totalPages, safePageIdx === 0);
-    onProgressUpdatedRef.current(manga.id, saved);
+    const isInitial = safePageIdx === 0;
+    progressFlushRef.current = {
+      mangaId: manga.id,
+      page: safePageIdx + 1,
+      total: totalPages,
+      inc: isInitial,
+    };
+    const timer = setTimeout(() => {
+      const pending = progressFlushRef.current;
+      if (!pending) return;
+      progressFlushRef.current = null;
+      const saved = saveVideoProgress(pending.mangaId, pending.page, pending.total, pending.inc);
+      onProgressUpdatedRef.current(pending.mangaId, saved);
+    }, isInitial ? 200 : 1200);
+    return () => {
+      clearTimeout(timer);
+    };
   }, [manga.id, safePageIdx, totalPages]);
 
-  // High-priority immediate loader for current page (+ spread & next 4 pages)
+  // Flush any pending page progress when switching manga or closing reader
   useEffect(() => {
-    if (totalPages === 0 || readingMode === "vertical") return;
+    return () => {
+      const pending = progressFlushRef.current;
+      if (!pending) return;
+      progressFlushRef.current = null;
+      const saved = saveVideoProgress(pending.mangaId, pending.page, pending.total, pending.inc);
+      onProgressUpdatedRef.current(pending.mangaId, saved);
+    };
+  }, [manga.id]);
+
+  // High-priority immediate loader for current page (+ spread & next 4 pages) with GPU bitmap retention
+  useEffect(() => {
+    if (totalPages === 0 || readingMode === "vertical" || lastMangaIdRef.current !== manga.id) return;
     let active = true;
+    const isEnc = Boolean(manga.encrypted);
+
+    const retainDecoded = (url: string) => {
+      if (typeof Image === "undefined") return;
+      const map = decodedWarmImgsRef.current;
+      if (map.has(url)) {
+        const existing = map.get(url)!;
+        map.delete(url);
+        map.set(url, existing);
+        return;
+      }
+      const img = new Image();
+      img.decoding = "async";
+      img.src = url;
+      if (typeof img.decode === "function") {
+        img.decode().catch(() => undefined);
+      }
+      map.set(url, img);
+      while (map.size > 6) {
+        const oldest = map.keys().next().value;
+        if (!oldest) break;
+        map.delete(oldest);
+      }
+    };
 
     const curPage = pages[pageIdx];
-    const syncCurUrl = curPage
-      ? getSyncCachedMangaPageUrl(curPage.fileId, Boolean(manga.encrypted))
-      : null;
+    const syncCurUrl = curPage ? getSyncCachedMangaPageUrl(curPage.fileId, isEnc) : null;
     const currentMissing = !pageUrls[pageIdx] && !syncCurUrl;
+    loadingCurrentRef.current = currentMissing;
     setLoadingCurrent(currentMissing);
     if (syncCurUrl && pageUrls[pageIdx] !== syncCurUrl) {
       setPageUrls((prev) => (prev[pageIdx] === syncCurUrl ? prev : { ...prev, [pageIdx]: syncCurUrl }));
@@ -474,7 +556,7 @@ export default function MangaReaderModal({
 
     const priorityIndices: number[] = [pageIdx];
     if (pageIdx + 1 < totalPages) priorityIndices.push(pageIdx + 1);
-    for (let offset = 2; offset <= 5; offset += 1) {
+    for (let offset = 2; offset <= 4; offset += 1) {
       if (pageIdx + offset < totalPages) priorityIndices.push(pageIdx + offset);
     }
     if (pageIdx - 1 >= 0) priorityIndices.push(pageIdx - 1);
@@ -482,34 +564,52 @@ export default function MangaReaderModal({
     priorityIndices.forEach((idx, rank) => {
       const page = pages[idx];
       if (!page) return;
+      const syncHit = getSyncCachedMangaPageUrl(page.fileId, isEnc);
+      if (syncHit) {
+        if (rank <= 3) retainDecoded(syncHit);
+        if (idx === pageIdx) {
+          loadingCurrentRef.current = false;
+          setLoadingCurrent(false);
+        }
+        return;
+      }
       driveFetchMangaPageUrl(
         page.fileId,
         accessToken,
-        Boolean(manga.encrypted),
+        isEnc,
         masterKey,
         page.mimeType || "image/jpeg",
         rank <= 2 ? "high" : "low"
       )
         .then((url) => {
           if (!active) return;
-          setPageUrls((prev) => (prev[idx] === url ? prev : { ...prev, [idx]: url }));
-          if (idx === pageIdx) setLoadingCurrent(false);
+          if (rank <= 3) retainDecoded(url);
+          if (idx <= pageIdx + 2 && idx >= pageIdx - 1) {
+            setPageUrls((prev) => (prev[idx] === url ? prev : { ...prev, [idx]: url }));
+          }
+          if (idx === pageIdx) {
+            loadingCurrentRef.current = false;
+            setLoadingCurrent(false);
+          }
         })
         .catch((err) => {
           if (!active) return;
           if (err instanceof Error && err.message === "AUTH_EXPIRED") {
             onAuthExpiredRef.current();
           }
-          if (idx === pageIdx) setLoadingCurrent(false);
+          if (idx === pageIdx) {
+            loadingCurrentRef.current = false;
+            setLoadingCurrent(false);
+          }
         });
     });
 
     return () => {
       active = false;
     };
-  }, [pageIdx, pages, totalPages, accessToken, manga.encrypted, masterKey, readingMode]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [manga.id, pageIdx, pages, totalPages, accessToken, manga.encrypted, masterKey, readingMode]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // High-speed 6-parallel background full-manga preloader (batched state updates -> zero render storm!)
+  // Gentle playhead-centered 2-worker preloader (never starves active page turn or floods React state!)
   useEffect(() => {
     if (totalPages === 0) {
       setCachedCount(0);
@@ -524,76 +624,60 @@ export default function MangaReaderModal({
     }
     setCachedCount(countedFileIds.size);
 
-    const pendingUrls = new Map<number, string>();
     let countDirty = false;
     let flushTimer: ReturnType<typeof setTimeout> | null = null;
-
-    const flushBatch = () => {
+    const flushCount = () => {
       flushTimer = null;
-      if (cancelled) return;
-      if (pendingUrls.size > 0 && readingModeRef.current !== "vertical") {
-        const snapshot = Array.from(pendingUrls.entries());
-        pendingUrls.clear();
-        setPageUrls((prev) => {
-          let changed = false;
-          const next = { ...prev };
-          for (const [idx, u] of snapshot) {
-            if (next[idx] !== u) {
-              next[idx] = u;
-              changed = true;
-            }
-          }
-          return changed ? next : prev;
-        });
-      } else {
-        pendingUrls.clear();
-      }
-      if (countDirty) {
-        countDirty = false;
-        setCachedCount(countedFileIds.size);
-      }
+      if (cancelled || !countDirty) return;
+      countDirty = false;
+      setCachedCount(countedFileIds.size);
     };
-
-    const scheduleFlush = () => {
+    const scheduleCountFlush = () => {
       if (flushTimer !== null) return;
-      flushTimer = setTimeout(flushBatch, 280);
+      flushTimer = setTimeout(flushCount, 1200);
     };
 
-    const startIdx = computeStartIdx(initialProgressRef.current);
-    const queuedSet = new Set<number>();
-    const queueOrder: number[] = [];
-    const pushIdx = (idx: number) => {
-      if (idx >= 0 && idx < totalPages && !queuedSet.has(idx)) {
-        queuedSet.add(idx);
-        queueOrder.push(idx);
+    const inFlightIdx = new Set<number>();
+    const pickNextPageIndex = (): number | null => {
+      const center = pageIdxRef.current;
+      // 1. Next 16 pages ahead of live reading position (re-centers automatically after scrubbing!)
+      for (let off = 1; off <= Math.min(16, totalPages); off += 1) {
+        const idx = center + off;
+        if (idx >= totalPages) break;
+        const p = pages[idx];
+        if (p && !inFlightIdx.has(idx) && !countedFileIds.has(p.fileId)) return idx;
       }
+      // 2. 12 evenly-spaced scrubber keyframe pages
+      if (totalPages > 16) {
+        for (let s = 0; s < 12; s += 1) {
+          const idx = Math.round((s / 11) * (totalPages - 1));
+          const p = pages[idx];
+          if (p && !inFlightIdx.has(idx) && !countedFileIds.has(p.fileId)) return idx;
+        }
+      }
+      // 3. Remaining pages forward (capped at 160 pages to stay iPad-RAM friendly)
+      const cap = Math.min(totalPages, 160);
+      for (let off = 17; off < cap; off += 1) {
+        const idx = (center + off) % totalPages;
+        const p = pages[idx];
+        if (p && !inFlightIdx.has(idx) && !countedFileIds.has(p.fileId)) return idx;
+      }
+      return null;
     };
-
-    // 1. Immediate next 10 pages from current position for zero-wait turning
-    for (let i = 0; i < Math.min(totalPages, 10); i += 1) {
-      pushIdx((startIdx + i) % totalPages);
-    }
-    // 2. Evenly-spaced keyframe pages across the entire manga for instant scrubber previews
-    if (totalPages > 16) {
-      const sampleCount = 16;
-      for (let s = 0; s < sampleCount; s += 1) {
-        pushIdx(Math.round((s / (sampleCount - 1)) * (totalPages - 1)));
-      }
-    }
-    // 3. Remaining pages up to 220 pages around current position (memory-safe on iPadOS)
-    const maxPreload = Math.min(totalPages, 220);
-    for (let i = 0; i < maxPreload; i += 1) {
-      pushIdx((startIdx + i) % totalPages);
-    }
 
     const worker = async () => {
-      while (!cancelled && queueOrder.length > 0) {
-        const idx = queueOrder.shift();
-        if (idx === undefined) break;
+      while (!cancelled) {
+        if (loadingCurrentRef.current) {
+          await new Promise((r) => setTimeout(r, 150));
+          continue;
+        }
+        const idx = pickNextPageIndex();
+        if (idx === null) break;
         const page = pages[idx];
         if (!page) continue;
+        inFlightIdx.add(idx);
         try {
-          const url = await driveFetchMangaPageUrl(
+          await driveFetchMangaPageUrl(
             page.fileId,
             accessToken,
             isEnc,
@@ -601,36 +685,34 @@ export default function MangaReaderModal({
             page.mimeType || "image/jpeg",
             "low"
           );
-          if (!cancelled) {
-            if (readingModeRef.current !== "vertical") {
-              pendingUrls.set(idx, url);
-            }
-            if (!countedFileIds.has(page.fileId)) {
-              countedFileIds.add(page.fileId);
-              countDirty = true;
-            }
-            scheduleFlush();
+          if (!cancelled && !countedFileIds.has(page.fileId)) {
+            countedFileIds.add(page.fileId);
+            countDirty = true;
+            scheduleCountFlush();
           }
         } catch {
-          // Ignore individual background prefetch failure
+          // Mark attempted so we don't spin infinitely on a bad page
+          countedFileIds.add(page.fileId);
+        } finally {
+          inFlightIdx.delete(idx);
         }
       }
     };
 
     const timer = setTimeout(() => {
       if (!cancelled) {
-        Promise.all(Array.from({ length: 6 }, () => worker()))
-          .then(() => flushBatch())
+        Promise.all(Array.from({ length: 2 }, () => worker()))
+          .then(() => flushCount())
           .catch(() => undefined);
       }
-    }, 150);
+    }, 350);
 
     return () => {
       cancelled = true;
       clearTimeout(timer);
       if (flushTimer !== null) clearTimeout(flushTimer);
     };
-  }, [manga.id, pages, totalPages, accessToken, manga.encrypted, masterKey, computeStartIdx, setPageUrls]);
+  }, [manga.id, pages, totalPages, accessToken, manga.encrypted, masterKey]);
 
   const goNext = useCallback(() => {
     const cur = pageIdxRef.current;
@@ -687,36 +769,51 @@ export default function MangaReaderModal({
   const currentPageReady = Boolean(pageUrls[pageIdx]) && !loadingCurrent;
 
   // Auto-Slide timer (paused when minimized to Home!)
+  // Smooth vertical auto-scroll (isolated from pageIdx so scroll interval never restarts at page boundaries!)
   useEffect(() => {
-    if (!autoSlide || minimized || totalPages === 0) {
+    if (!autoSlide || minimized || totalPages === 0 || readingMode !== "vertical") {
       return;
     }
-
-    if (readingMode === "vertical") {
-      // Smooth vertical auto-scroll proportional to slideSec (faster slideSec = faster scroll)
-      const pxPerTick = Math.max(1.5, Math.round((420 / Math.max(1, slideSec)) / 20));
-      const timer = setInterval(() => {
-        const scroller = verticalScrollRef.current;
-        if (!scroller) return;
-        const atBottom =
-          scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 4;
-        if (atBottom) {
-          if (nextQueueItem && onSelectQueueIndex && nextQueueTargetIdx >= 0) {
-            onSelectQueueIndex(nextQueueTargetIdx);
-          } else if (nextManga && onSelectManga) {
-            onSelectManga(nextManga);
-          } else if (loopSlide) {
-            scroller.scrollTo({ top: 0 });
-          } else {
-            setAutoSlide(false);
-          }
+    const pxPerTick = Math.max(1.5, Math.round((420 / Math.max(1, slideSec)) / 20));
+    const timer = setInterval(() => {
+      const scroller = verticalScrollRef.current;
+      if (!scroller) return;
+      const atBottom =
+        scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 4;
+      if (atBottom) {
+        if (nextQueueItem && onSelectQueueIndex && nextQueueTargetIdx >= 0) {
+          onSelectQueueIndex(nextQueueTargetIdx);
+        } else if (nextManga && onSelectManga) {
+          onSelectManga(nextManga);
+        } else if (loopSlide) {
+          scroller.scrollTo({ top: 0 });
         } else {
-          scroller.scrollTop += pxPerTick;
+          setAutoSlide(false);
         }
-      }, 50);
-      return () => clearInterval(timer);
-    }
+      } else {
+        scroller.scrollTop += pxPerTick;
+      }
+    }, 50);
+    return () => clearInterval(timer);
+  }, [
+    autoSlide,
+    minimized,
+    slideSec,
+    loopSlide,
+    readingMode,
+    totalPages,
+    nextQueueItem,
+    nextQueueTargetIdx,
+    onSelectQueueIndex,
+    nextManga,
+    onSelectManga,
+  ]);
 
+  // Paged auto-slide timer
+  useEffect(() => {
+    if (!autoSlide || minimized || totalPages === 0 || readingMode === "vertical") {
+      return;
+    }
     // Wait until current page is decrypted/loaded before starting countdown
     if (!currentPageReady) return;
 
@@ -726,22 +823,7 @@ export default function MangaReaderModal({
     }, totalMs);
 
     return () => clearTimeout(timer);
-  }, [
-    autoSlide,
-    minimized,
-    slideSec,
-    loopSlide,
-    readingMode,
-    currentPageReady,
-    pageIdx,
-    totalPages,
-    goNext,
-    nextQueueItem,
-    nextQueueTargetIdx,
-    onSelectQueueIndex,
-    nextManga,
-    onSelectManga,
-  ]);
+  }, [autoSlide, minimized, slideSec, readingMode, currentPageReady, pageIdx, totalPages, goNext]);
 
   // Keyboard navigation (disabled when minimized to Home so Home shortcuts never flip hidden manga!)
   useEffect(() => {
@@ -787,7 +869,14 @@ export default function MangaReaderModal({
   }, [readingMode, goNext, goPrev, minimized, videoPickerOpen, seriesPickerOpen, queuePickerOpen]);
 
   const hoverIdx = hoverScrub?.idx ?? null;
-  const hoverPreviewUrl = hoverIdx !== null ? pageUrls[hoverIdx] : undefined;
+  const hoverPageObj = hoverIdx !== null ? pages[hoverIdx] : undefined;
+  const hoverPreviewUrl =
+    hoverIdx !== null
+      ? (pageUrls[hoverIdx] ??
+        (hoverPageObj
+          ? getSyncCachedMangaPageUrl(hoverPageObj.fileId, Boolean(manga.encrypted))
+          : undefined))
+      : undefined;
 
   // Debounced high-priority fetch for scrub-bar thumbnail preview if not cached yet
   useEffect(() => {
@@ -1479,11 +1568,12 @@ export default function MangaReaderModal({
                 fileId={p.fileId}
                 mimeType={p.mimeType}
                 pageNumber={idx + 1}
+                isNearActive={Math.abs(idx - safePageIdx) <= 10}
                 accessToken={accessToken}
                 encrypted={Boolean(manga.encrypted)}
                 masterKey={masterKey}
                 onVisible={handleVerticalPageVisible}
-                onAuthExpired={onAuthExpired}
+                onAuthExpired={stableOnAuthExpired}
               />
             ))}
           </div>
@@ -1510,7 +1600,8 @@ export default function MangaReaderModal({
                 <img
                   src={primaryUrl}
                   alt={`Page ${pageIdx + 1}`}
-                  className={`max-h-full select-none object-contain drop-shadow-[0_18px_48px_rgba(0,0,0,0.85)] ${
+                  decoding="sync"
+                  className={`max-h-full select-none object-contain ${
                     secondaryUrl ? "h-full max-w-[50%]" : "h-full w-full max-w-full"
                   }`}
                   draggable={false}
@@ -1521,7 +1612,8 @@ export default function MangaReaderModal({
                 <img
                   src={secondaryUrl}
                   alt={`Page ${secondaryIdx + 1}`}
-                  className="h-full max-h-full max-w-[50%] select-none object-contain drop-shadow-[0_18px_48px_rgba(0,0,0,0.85)]"
+                  decoding="sync"
+                  className="h-full max-h-full max-w-[50%] select-none object-contain"
                   draggable={false}
                 />
               )}
@@ -1652,37 +1744,21 @@ export default function MangaReaderModal({
                   {/* Floating Page Thumbnail Preview Popup (Apple Liquid Glass) */}
                   {hoverScrub && (
                     <div
-                      className="pointer-events-none absolute bottom-8 z-30 -translate-x-1/2 overflow-hidden rounded-2xl border border-white/20 bg-black/55 shadow-[inset_0_1px_0_rgba(255,255,255,0.28),0_18px_48px_rgba(0,0,0,0.75)] backdrop-blur-2xl"
+                      className="pointer-events-none absolute bottom-8 z-30 -translate-x-1/2 overflow-hidden rounded-2xl border border-white/20 bg-zinc-950/95 shadow-2xl"
                       style={{
                         left: `${Math.min(88, Math.max(12, hoverScrub.visualRatio * 100))}%`,
                       }}
                     >
                       <div className="relative flex h-[164px] w-[118px] items-center justify-center overflow-hidden bg-[#060609] sm:h-[192px] sm:w-[138px]">
                         {hoverPreviewUrl ? (
-                          <>
-                            {/* eslint-disable-next-line @next/next/no-img-element */}
-                            <img
-                              src={hoverPreviewUrl}
-                              alt=""
-                              aria-hidden="true"
-                              className="pointer-events-none absolute inset-0 h-full w-full scale-125 object-cover opacity-80 blur-2xl saturate-[1.8] brightness-[0.34]"
-                              draggable={false}
-                            />
-                            <div
-                              className="pointer-events-none absolute inset-0 backdrop-blur-xl"
-                              style={{
-                                background:
-                                  "radial-gradient(ellipse 75% 60% at 15% 15%, rgba(255,255,255,0.16), transparent 60%), linear-gradient(135deg, rgba(255,255,255,0.06) 0%, rgba(8,8,14,0.45) 55%, rgba(255,255,255,0.05) 100%)",
-                              }}
-                            />
-                            {/* eslint-disable-next-line @next/next/no-img-element */}
-                            <img
-                              src={hoverPreviewUrl}
-                              alt={`Preview Page ${hoverScrub.idx + 1}`}
-                              className="relative z-10 h-full w-full select-none object-contain drop-shadow-[0_6px_16px_rgba(0,0,0,0.85)]"
-                              draggable={false}
-                            />
-                          </>
+                          // eslint-disable-next-line @next/next/no-img-element
+                          <img
+                            src={hoverPreviewUrl}
+                            alt={`Preview Page ${hoverScrub.idx + 1}`}
+                            decoding="async"
+                            className="relative z-10 h-full w-full select-none object-contain"
+                            draggable={false}
+                          />
                         ) : (
                           <div className="flex flex-col items-center gap-1.5 text-zinc-300">
                             <Loader2 className="h-5 w-5 animate-spin text-rose-500" />
@@ -1690,7 +1766,7 @@ export default function MangaReaderModal({
                           </div>
                         )}
                       </div>
-                      <div className="border-t border-white/10 bg-black/55 px-2.5 py-1 text-center font-mono text-xs font-bold text-white backdrop-blur-xl">
+                      <div className="border-t border-white/10 bg-zinc-950 px-2.5 py-1 text-center font-mono text-xs font-bold text-white">
                         {hoverScrub.idx + 1} / {totalPages} P
                       </div>
                     </div>

@@ -44,13 +44,15 @@ export function HorizontalShelf({
     const target = e.target as HTMLElement | null;
     if (target?.closest("input, textarea, select")) return;
     const el = scrollerRef.current;
-    if (!el || el.scrollWidth <= el.clientWidth + 2) return;
+    if (!el) return;
+    const maxScroll = Math.max(0, el.scrollWidth - el.clientWidth);
+    if (maxScroll <= 2) return;
 
     stopMomentum();
-    el.style.scrollBehavior = "auto";
 
     const startX = e.clientX;
     const startScrollLeft = el.scrollLeft;
+    let currentScroll = startScrollLeft;
     let latestX = startX;
     let dragRafId: number | null = null;
     let moved = false;
@@ -59,7 +61,8 @@ export function HorizontalShelf({
 
     const flushDragScroll = () => {
       dragRafId = null;
-      el.scrollLeft = startScrollLeft - (latestX - startX);
+      currentScroll = Math.max(0, Math.min(maxScroll, startScrollLeft - (latestX - startX)));
+      el.scrollLeft = currentScroll;
     };
 
     const onMouseMove = (ev: MouseEvent) => {
@@ -115,8 +118,6 @@ export function HorizontalShelf({
         vx = Math.max(-4.5, Math.min(4.5, vx));
         if (Math.abs(vx) > 0.08) {
           let prevTime = now;
-          const maxScroll = Math.max(0, el.scrollWidth - el.clientWidth);
-          let currentScroll = el.scrollLeft;
           const stepMomentum = (frameNow: number) => {
             const frameDt = Math.min(48, Math.max(1, frameNow - prevTime));
             prevTime = frameNow;

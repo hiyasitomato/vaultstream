@@ -35,7 +35,6 @@ export default function RootLayout({
       <head>
         <link rel="preconnect" href="https://www.googleapis.com" crossOrigin="anonymous" />
         <link rel="dns-prefetch" href="https://www.googleapis.com" />
-        <link rel="preconnect" href="https://accounts.google.com" crossOrigin="anonymous" />
         <link rel="dns-prefetch" href="https://accounts.google.com" />
       </head>
       <body className="min-h-screen bg-[#0b0b0e] text-zinc-100 antialiased">

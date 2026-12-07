@@ -19,6 +19,11 @@ const ROW_DATE_FORMATTER = new Intl.DateTimeFormat("ja-JP", {
   day: "2-digit",
 });
 
+const ROW_AMBIENT_GRADIENT_STYLE = {
+  background:
+    "radial-gradient(ellipse 75% 60% at 15% 12%, rgba(255,255,255,0.16), transparent 60%), linear-gradient(135deg, rgba(255,255,255,0.07) 0%, rgba(8,8,14,0.48) 55%, rgba(255,255,255,0.05) 100%)",
+} as const;
+
 interface VideoListRowProps {
   video: VaultVideoItem;
   accessToken: string;
@@ -67,32 +72,24 @@ function VideoListRow({
   onClickGenre,
 }: VideoListRowProps) {
   const rowRef = useRef<HTMLDivElement | null>(null);
-  const [inView, setInView] = useState(() =>
-    Boolean(
-      getSyncCachedThumbnailUrl(
-        video.thumbnailFileId,
-        Boolean(video.encrypted),
-        video.thumbnailModifiedTime
-      )
-    )
+  const isVisibleNowRef = useRef(false);
+  const initialThumbUrl = getSyncCachedThumbnailUrl(
+    video.thumbnailFileId,
+    Boolean(video.encrypted),
+    video.thumbnailModifiedTime
   );
-  const [isVisibleNow, setIsVisibleNow] = useState(false);
-  const [thumbUrl, setThumbUrl] = useState<string | null>(() =>
-    getSyncCachedThumbnailUrl(
-      video.thumbnailFileId,
-      Boolean(video.encrypted),
-      video.thumbnailModifiedTime
-    )
-  );
+  const [inView, setInView] = useState(() => Boolean(initialThumbUrl));
+  const [thumbUrl, setThumbUrl] = useState<string | null>(() => initialThumbUrl);
 
   useEffect(() => {
+    if (thumbUrl || !video.thumbnailFileId) return;
     const el = rowRef.current;
     if (!el) return;
     const unsubPreload = observeElementOnce(el, () => setInView(true), "1400px 200px");
     const unsubVisible = observeElementOnce(
       el,
       () => {
-        setIsVisibleNow(true);
+        isVisibleNowRef.current = true;
         setInView(true);
       },
       "100px"
@@ -101,7 +98,7 @@ function VideoListRow({
       unsubPreload();
       unsubVisible();
     };
-  }, []);
+  }, [thumbUrl, video.thumbnailFileId]);
 
   useEffect(() => {
     let active = true;
@@ -126,7 +123,7 @@ function VideoListRow({
       Boolean(video.encrypted),
       masterKey,
       video.thumbnailModifiedTime,
-      isVisibleNow ? "high" : "normal"
+      isVisibleNowRef.current ? "high" : "normal"
     )
       .then((url) => {
         if (active) setThumbUrl(url);
@@ -139,7 +136,6 @@ function VideoListRow({
     };
   }, [
     inView,
-    isVisibleNow,
     video.thumbnailFileId,
     video.thumbnailModifiedTime,
     video.encrypted,
@@ -222,7 +218,8 @@ function VideoListRow({
         <button
           type="button"
           onClick={handlePrimaryClick}
-          onPointerDown={() => {
+          onPointerDown={(e) => {
+            if (e.pointerType !== "mouse") return;
             if (!selectionMode) {
               prewarmVideoForInstantPlay(video, accessToken, masterKey, getResumeSec(), "high");
             }
@@ -250,14 +247,11 @@ function VideoListRow({
                     aria-hidden="true"
                     decoding="async"
                     draggable={false}
-                    className="pointer-events-none absolute inset-0 h-full w-full scale-125 select-none object-cover opacity-80 blur-xl saturate-[1.8] brightness-[0.34]"
+                    className="pointer-events-none absolute inset-0 h-full w-full scale-110 select-none object-cover opacity-75 blur-md saturate-150 brightness-[0.34]"
                   />
                   <div
                     className="pointer-events-none absolute inset-0"
-                    style={{
-                      background:
-                        "radial-gradient(ellipse 75% 60% at 15% 12%, rgba(255,255,255,0.16), transparent 60%), linear-gradient(135deg, rgba(255,255,255,0.07) 0%, rgba(8,8,14,0.48) 55%, rgba(255,255,255,0.05) 100%)",
-                    }}
+                    style={ROW_AMBIENT_GRADIENT_STYLE}
                   />
                 </>
               )}
@@ -285,7 +279,8 @@ function VideoListRow({
         {video.kind !== "manga" && !selectionMode && video.duration > 0 && (
           <button
             type="button"
-            onPointerDown={() => {
+            onPointerDown={(e) => {
+              if (e.pointerType !== "mouse") return;
               prewarmVideoForInstantPlay(
                 video,
                 accessToken,
@@ -298,7 +293,7 @@ function VideoListRow({
               e.stopPropagation();
               onSelect(video, effectiveThumbTimeSec);
             }}
-            className={`absolute bottom-1 left-1 inline-flex items-center gap-0.5 rounded px-1 py-0.5 font-mono text-[9px] font-semibold backdrop-blur-sm transition ${
+            className={`absolute bottom-1 left-1 inline-flex items-center gap-0.5 rounded px-1 py-0.5 font-mono text-[9px] font-semibold transition ${
               isCustomThumbTime && !thumbnailAutoPicked
                 ? "bg-emerald-950/90 text-emerald-200 ring-1 ring-emerald-500/40 hover:bg-emerald-900"
                 : isCustomThumbTime && thumbnailAutoPicked
@@ -337,7 +332,8 @@ function VideoListRow({
       <div className="min-w-0 flex-1">
         <button
           type="button"
-          onPointerDown={() => {
+          onPointerDown={(e) => {
+            if (e.pointerType !== "mouse") return;
             if (!selectionMode) {
               prewarmVideoForInstantPlay(video, accessToken, masterKey, getResumeSec(), "high");
             }
