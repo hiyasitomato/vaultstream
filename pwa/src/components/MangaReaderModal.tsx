@@ -444,6 +444,9 @@ export default function MangaReaderModal({
 
   const verticalScrollRef = useRef<HTMLDivElement | null>(null);
   const scrubBarRef = useRef<HTMLDivElement | null>(null);
+  const scrubBarRectRef = useRef<{ left: number; width: number } | null>(null);
+  const scrubRafRef = useRef<number | null>(null);
+  const pendingScrubRef = useRef<{ idx: number; visualRatio: number } | null>(null);
   const isDraggingScrubRef = useRef(false);
   const suppressTapUntilRef = useRef<number>(0);
   const onProgressUpdatedRef = useRef(onProgressUpdated);
@@ -474,10 +477,25 @@ export default function MangaReaderModal({
     setHoverScrub(null);
     setIsDraggingScrub(false);
     isDraggingScrubRef.current = false;
+    scrubBarRectRef.current = null;
+    pendingScrubRef.current = null;
+    if (scrubRafRef.current !== null) {
+      cancelAnimationFrame(scrubRafRef.current);
+      scrubRafRef.current = null;
+    }
     if (verticalScrollRef.current) {
       verticalScrollRef.current.scrollTop = 0;
     }
   }, [manga.id, computeStartIdx]);
+
+  useEffect(() => {
+    return () => {
+      if (scrubRafRef.current !== null) {
+        cancelAnimationFrame(scrubRafRef.current);
+        scrubRafRef.current = null;
+      }
+    };
+  }, []);
 
   const safePageIdx = totalPages > 0 ? Math.min(totalPages - 1, Math.max(0, pageIdx)) : 0;
   const stepSize = spreadMode === "double" && readingMode !== "vertical" ? 2 : 1;
@@ -878,44 +896,104 @@ export default function MangaReaderModal({
           : undefined))
       : undefined;
 
-  // Debounced high-priority fetch for scrub-bar thumbnail preview if not cached yet
+  // Debounced high-priority fetch for scrub-bar thumbnail preview if not cached yet (+ spread companion page)
   useEffect(() => {
-    if (hoverIdx === null || hoverPreviewUrl) return;
+    if (hoverIdx === null) return;
     const page = pages[hoverIdx];
-    if (!page) return;
+    const nextSpreadPage =
+      spreadMode === "double" && hoverIdx + 1 < pages.length ? pages[hoverIdx + 1] : undefined;
+    const needsMain = Boolean(page && !hoverPreviewUrl);
+    const needsCompanion = Boolean(
+      nextSpreadPage &&
+        !pageUrls[hoverIdx + 1] &&
+        !getSyncCachedMangaPageUrl(nextSpreadPage.fileId, Boolean(manga.encrypted))
+    );
+    if (!needsMain && !needsCompanion) return;
 
     let active = true;
     const timer = setTimeout(() => {
-      driveFetchMangaPageUrl(
-        page.fileId,
-        accessToken,
-        Boolean(manga.encrypted),
-        masterKey,
-        page.mimeType || "image/jpeg",
-        "high"
-      )
-        .then((url) => {
-          if (!active) return;
-          setPageUrls((prev) => (prev[hoverIdx] === url ? prev : { ...prev, [hoverIdx]: url }));
-        })
-        .catch(() => undefined);
+      if (needsMain && page) {
+        driveFetchMangaPageUrl(
+          page.fileId,
+          accessToken,
+          Boolean(manga.encrypted),
+          masterKey,
+          page.mimeType || "image/jpeg",
+          "high"
+        )
+          .then((url) => {
+            if (!active) return;
+            setPageUrls((prev) => (prev[hoverIdx] === url ? prev : { ...prev, [hoverIdx]: url }));
+          })
+          .catch(() => undefined);
+      }
+      if (needsCompanion && nextSpreadPage) {
+        driveFetchMangaPageUrl(
+          nextSpreadPage.fileId,
+          accessToken,
+          Boolean(manga.encrypted),
+          masterKey,
+          nextSpreadPage.mimeType || "image/jpeg",
+          "low"
+        )
+          .then((url) => {
+            if (!active) return;
+            setPageUrls((prev) =>
+              prev[hoverIdx + 1] === url ? prev : { ...prev, [hoverIdx + 1]: url }
+            );
+          })
+          .catch(() => undefined);
+      }
     }, 70);
 
     return () => {
       active = false;
       clearTimeout(timer);
     };
-  }, [hoverIdx, hoverPreviewUrl, pages, accessToken, manga.encrypted, masterKey]);
+  }, [hoverIdx, hoverPreviewUrl, pages, pageUrls, spreadMode, accessToken, manga.encrypted, masterKey]);
 
-  const getScrubInfoFromClientX = (clientX: number) => {
+  const refreshScrubBarRect = () => {
     const el = scrubBarRef.current;
-    if (!el || totalPages <= 1) return null;
+    if (!el) return null;
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0) return null;
+    const cached = { left: rect.left, width: rect.width };
+    scrubBarRectRef.current = cached;
+    return cached;
+  };
+
+  const getScrubInfoFromClientX = (clientX: number) => {
+    if (totalPages <= 1) return null;
+    const rect = scrubBarRectRef.current ?? refreshScrubBarRect();
+    if (!rect || rect.width <= 0) return null;
     const visualRatio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
     const pageRatio = readingMode === "rtl" ? 1 - visualRatio : visualRatio;
     const idx = Math.min(totalPages - 1, Math.max(0, Math.round(pageRatio * (totalPages - 1))));
     return { idx, visualRatio };
+  };
+
+  const scheduleScrubHoverUpdate = (info: { idx: number; visualRatio: number }) => {
+    pendingScrubRef.current = info;
+    if (scrubRafRef.current !== null) return;
+    scrubRafRef.current = requestAnimationFrame(() => {
+      scrubRafRef.current = null;
+      const next = pendingScrubRef.current;
+      if (!next) return;
+      setHoverScrub((prev) =>
+        prev && prev.idx === next.idx && Math.abs(prev.visualRatio - next.visualRatio) < 0.004
+          ? prev
+          : next
+      );
+    });
+  };
+
+  const clearScrubHover = () => {
+    pendingScrubRef.current = null;
+    if (scrubRafRef.current !== null) {
+      cancelAnimationFrame(scrubRafRef.current);
+      scrubRafRef.current = null;
+    }
+    setHoverScrub(null);
   };
 
   const handleTapZone = (clientX: number, rect: DOMRect) => {
@@ -1659,16 +1737,16 @@ export default function MangaReaderModal({
         }`}
       >
         <div className="mx-auto flex max-w-4xl flex-col gap-2">
-          {/* Page Scrubber with Video-Player-Style Floating Thumbnail Preview */}
+          {/* Page Scrubber with Video-Player-Style Floating Thumbnail Preview (GPU scaleX + rAF + Cached Rect) */}
           {readingMode !== "vertical" && totalPages > 1 && (() => {
             const displayIdx = isDraggingScrub && hoverScrub ? hoverScrub.idx : pageIdx;
-            const activePct = (displayIdx / Math.max(1, totalPages - 1)) * 100;
-            const hoverPct = hoverScrub
-              ? (hoverScrub.idx / Math.max(1, totalPages - 1)) * 100
-              : null;
+            const activeRatio = displayIdx / Math.max(1, totalPages - 1);
+            const activePct = activeRatio * 100;
+            const hoverRatio = hoverScrub ? hoverScrub.idx / Math.max(1, totalPages - 1) : null;
             const thumbLeftPct = readingMode === "rtl" ? 100 - activePct : activePct;
-            const cachePct = Math.min(100, (cachedCount / Math.max(1, totalPages)) * 100);
+            const cacheRatio = Math.min(1, cachedCount / Math.max(1, totalPages));
             const isRtl = readingMode === "rtl";
+            const dragPageDelta = isDraggingScrub && hoverScrub ? hoverScrub.idx - pageIdx : 0;
 
             return (
               <div className="flex items-center gap-3">
@@ -1682,8 +1760,34 @@ export default function MangaReaderModal({
 
                 <div
                   ref={scrubBarRef}
+                  tabIndex={0}
+                  onKeyDown={(e) => {
+                    if (e.key === "ArrowLeft") {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (isRtl) goNext();
+                      else goPrev();
+                    } else if (e.key === "ArrowRight") {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (isRtl) goPrev();
+                      else goNext();
+                    } else if (e.key === "Home") {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setPageIdx(0);
+                    } else if (e.key === "End") {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setPageIdx(totalPages - 1);
+                    }
+                  }}
+                  onPointerEnter={() => {
+                    refreshScrubBarRect();
+                  }}
                   onPointerDown={(e) => {
                     e.stopPropagation();
+                    refreshScrubBarRect();
                     isDraggingScrubRef.current = true;
                     setIsDraggingScrub(true);
                     try {
@@ -1693,17 +1797,14 @@ export default function MangaReaderModal({
                     }
                     const info = getScrubInfoFromClientX(e.clientX);
                     if (info) {
+                      pendingScrubRef.current = info;
                       setHoverScrub(info);
                     }
                   }}
                   onPointerMove={(e) => {
                     const info = getScrubInfoFromClientX(e.clientX);
                     if (info) {
-                      setHoverScrub((prev) =>
-                        prev && prev.idx === info.idx && Math.abs(prev.visualRatio - info.visualRatio) < 0.004
-                          ? prev
-                          : info
-                      );
+                      scheduleScrubHoverUpdate(info);
                     }
                   }}
                   onPointerUp={(e) => {
@@ -1715,36 +1816,40 @@ export default function MangaReaderModal({
                       } catch {
                         // Ignore
                       }
-                      const info = getScrubInfoFromClientX(e.clientX) ?? hoverScrub;
+                      const info =
+                        getScrubInfoFromClientX(e.clientX) ?? pendingScrubRef.current ?? hoverScrub;
                       if (info) {
                         setPageIdx(info.idx);
                       }
+                      scrubBarRectRef.current = null;
                       if (e.pointerType !== "mouse") {
-                        setHoverScrub(null);
+                        clearScrubHover();
                       }
                     }
                   }}
                   onPointerCancel={() => {
                     isDraggingScrubRef.current = false;
                     setIsDraggingScrub(false);
-                    setHoverScrub(null);
+                    scrubBarRectRef.current = null;
+                    clearScrubHover();
                   }}
                   onPointerLeave={() => {
                     if (!isDraggingScrubRef.current) {
-                      setHoverScrub(null);
+                      scrubBarRectRef.current = null;
+                      clearScrubHover();
                     }
                   }}
-                  className="group/seek relative flex h-6 flex-1 cursor-pointer touch-none items-center select-none"
+                  className="group/seek relative -my-2 flex h-10 flex-1 cursor-pointer touch-none items-center select-none focus:outline-none"
                   role="slider"
                   aria-label="ページ移動"
                   aria-valuemin={1}
                   aria-valuemax={totalPages}
                   aria-valuenow={displayIdx + 1}
                 >
-                  {/* Floating Page Thumbnail Preview Popup (Apple Liquid Glass) */}
+                  {/* Floating Page Thumbnail Preview Popup */}
                   {hoverScrub && (
                     <div
-                      className="pointer-events-none absolute bottom-8 z-30 -translate-x-1/2 overflow-hidden rounded-2xl border border-white/20 bg-zinc-950/95 shadow-2xl"
+                      className="pointer-events-none absolute bottom-10 z-30 -translate-x-1/2 overflow-hidden rounded-2xl border border-white/20 bg-zinc-950/95 shadow-2xl"
                       style={{
                         left: `${Math.min(88, Math.max(12, hoverScrub.visualRatio * 100))}%`,
                       }}
@@ -1766,32 +1871,51 @@ export default function MangaReaderModal({
                           </div>
                         )}
                       </div>
-                      <div className="border-t border-white/10 bg-zinc-950 px-2.5 py-1 text-center font-mono text-xs font-bold text-white">
-                        {hoverScrub.idx + 1} / {totalPages} P
+                      <div className="flex items-center justify-center gap-1.5 border-t border-white/10 bg-zinc-950 px-2.5 py-1 text-center font-mono text-xs font-bold text-white">
+                        <span>
+                          {hoverScrub.idx + 1} / {totalPages} P
+                        </span>
+                        {dragPageDelta !== 0 && (
+                          <span
+                            className={`text-[10px] font-semibold ${
+                              dragPageDelta > 0 ? "text-emerald-400" : "text-sky-400"
+                            }`}
+                          >
+                            ({dragPageDelta > 0 ? `+${dragPageDelta}` : dragPageDelta})
+                          </span>
+                        )}
                       </div>
                     </div>
                   )}
 
-                  {/* Scrubber Rail */}
-                  <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-white/20 transition-all group-hover/seek:h-2">
+                  {/* Scrubber Rail (100% GPU-composited scaleX!) */}
+                  <div
+                    className={`relative w-full overflow-hidden rounded-full bg-white/20 transition-[height] duration-150 ${
+                      isDraggingScrub ? "h-2" : "h-1.5 group-hover/seek:h-2"
+                    }`}
+                  >
                     {/* Preloaded indicator */}
                     <div
-                      className={`absolute inset-y-0 bg-emerald-400/25 transition-all duration-300 ${
-                        isRtl ? "right-0" : "left-0"
+                      className={`absolute inset-0 bg-emerald-400/25 transition-transform duration-300 ${
+                        isRtl ? "origin-right" : "origin-left"
                       }`}
-                      style={{ width: `${cachePct}%` }}
+                      style={{ transform: `scaleX(${cacheRatio})` }}
                     />
                     {/* Hover target fill */}
-                    {hoverPct !== null && (
+                    {hoverRatio !== null && (
                       <div
-                        className={`absolute inset-y-0 bg-white/45 ${isRtl ? "right-0" : "left-0"}`}
-                        style={{ width: `${hoverPct}%` }}
+                        className={`absolute inset-0 bg-white/45 ${
+                          isRtl ? "origin-right" : "origin-left"
+                        }`}
+                        style={{ transform: `scaleX(${hoverRatio})` }}
                       />
                     )}
                     {/* Active page fill */}
                     <div
-                      className={`absolute inset-y-0 bg-rose-500 ${isRtl ? "right-0" : "left-0"}`}
-                      style={{ width: `${activePct}%` }}
+                      className={`absolute inset-0 bg-rose-500 ${
+                        isRtl ? "origin-right" : "origin-left"
+                      }`}
+                      style={{ transform: `scaleX(${activeRatio})` }}
                     />
                   </div>
 
